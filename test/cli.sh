@@ -28,15 +28,18 @@ case "$cmd" in
     echo "msb 0.6.6-mock"
     ;;
   create)
-    image=$1; shift
+    image=""
     name=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --name | -n) name=$2; shift ;;
+        --file | --cpus | --memory | --idle-timeout | --secret | --volume | --net-rule | --label) shift ;;
+        --*) ;;
+        *) [ -z "$image" ] && image=$1 ;;
       esac
       shift
     done
-    jq -n --arg n "$name" --arg i "$image" --arg b "${MSB_BACKEND:-local}" \
+    jq -n --arg n "$name" --arg i "${image:-from-sandboxfile}" --arg b "${MSB_BACKEND:-local}" \
       '{name: $n, status: "Running", image: $i, backend: $b, slug: (if $b == "cloud" then ("slug-" + $n) else null end)}' \
       >"$DB/$name.json"
     ;;
@@ -167,3 +170,17 @@ lbl_empty=$(REX_MSB_HOME="$STATE" REX_MSB_ICON="" bash -c '. "$1"; rex_label dem
 lbl_custom=$(REX_MSB_HOME="$STATE" REX_MSB_ICON="[msb]" bash -c '. "$1"; rex_label demo' _ "$here/bin/rex-msb")
 [ "$lbl_custom" = "[msb] demo" ] || fail "expected custom ICON label, got '$lbl_custom'"
 echo "ok (icon-config)"
+
+# 7. Sandboxfile (--file) layering + --msb-arg forwarding
+printf 'image: ubuntu\n' >"$tmp/Sandboxfile"
+printf 'memory: 2G\n' >"$tmp/override.yaml"
+if run_cli new bad-file --file "$tmp/does-not-exist" >/dev/null 2>&1; then
+  fail "missing Sandboxfile should fail"
+fi
+out=$(run_cli new sfbox --file "$tmp/Sandboxfile" --file "$tmp/override.yaml" --msb-arg --trust-host-cas --json)
+printf '%s' "$out" | jq -e '.name == "sfbox"' >/dev/null || fail "unexpected sandboxfile output: $out"
+grep -q -- "create --file $tmp/Sandboxfile --file $tmp/override.yaml --name sfbox" "$MOCKDB/msb.log" ||
+  fail "expected layered --file flags without default positional image in msb create"
+grep -q -- '--trust-host-cas' "$MOCKDB/msb.log" || fail "--msb-arg not forwarded to msb create"
+run_cli delete sfbox --yes >/dev/null
+echo "ok (sandboxfile-and-extra-args)"

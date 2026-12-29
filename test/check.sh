@@ -40,6 +40,7 @@ check default '' '^msb_[a-z]+$' '^Microsandbox: ' 0
 check keys 'keys = { new = "cmd+shift+m", sessions = "cmd+shift+b", quick = "cmd+shift+q" }' '^msb_[a-z]+$' '^Microsandbox: ' 3
 check label 'label = "Work Mac"' '^msb_work_mac_[a-z]+$' '^Microsandbox %(Work Mac%): ' 0
 check options 'backend = "cloud", mode = "rex-host", image = "python", cpus = 2, memory = "2G", idle_minutes = 30, secrets = { "GITHUB_TOKEN@api.github.com" }' '^msb_[a-z]+$' '^Microsandbox: ' 0
+check sandboxfile 'sandboxfile = { "Sandboxfile", "override.yaml" }, extra_args = { "--trust-host-cas" }, presets = { { id = "dev", title = "Dev", sandboxfile = "Sandboxfile" } }' '^msb_[a-z]+$' '^Microsandbox: ' 0
 
 printf 'assert(loadfile("%s"))\n' "$here/bin/rex-msb-tabs.lua" >"$tmp/tabs.lua"
 out=$("$rex" config check "$tmp/tabs.lua" 2>&1) || { echo "$out"; echo "FAIL (tabs): bin/rex-msb-tabs.lua did not compile" >&2; exit 1; }

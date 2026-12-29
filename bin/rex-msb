@@ -2,7 +2,8 @@
 # rex-msb: open Rex sessions inside Microsandbox microVMs (local and Microsandbox Cloud).
 #
 #   rex-msb new [name]         create a microVM sandbox and open a Rex session in it
-#     --image <ref>              OCI image (default: ubuntu) or macos:<name>
+#     --image <ref>              OCI image (default: ubuntu unless --file is given)
+#     --file <path>              Sandboxfile / sandbox YAML config (repeatable, msb 0.8+)
 #     --backend <local|cloud>    where the microVM runs (default: local)
 #     --profile <name>           Microsandbox config.json profile (MSB_PROFILE)
 #     --mode <direct|rex-host>   direct tab (default) or persistent remote Rex host
@@ -13,6 +14,7 @@
 #     --mount <SRC:DST[:OPTS]>   bind/volume mount (local backend, repeatable)
 #     --net-rule <rule>          network egress/ingress rule (repeatable)
 #     --no-net                   disable network access by default
+#     --msb-arg <arg>            extra raw argument forwarded to `msb create` (repeatable)
 #     --repo <owner/name>        clone repo and create branch <name> inside sandbox
 #     --agent <claude|codex|shell> start coding agent in the repo
 #     --task <text>              initial task prompt for the agent
@@ -54,7 +56,7 @@ mkdir -p "$STATE/sessions" "$STATE/ssh.d" "$STATE/known_hosts.d"
 if [ -f "$STATE/config" ]; then
   while IFS='=' read -r k v; do
     case "$k" in
-      BACKEND | PROFILE | MODE | IMAGE | CPUS | MEMORY | IDLE_MINUTES | SECRETS | NET_RULES | NO_NET | CUSTOM | MSB | MSB_HOME | MSB_LIBKRUNFW_PATH | REX | SSH_HOST | GUEST_USER | API_URL | TABS | ICON | REPOS | AGENT)
+      BACKEND | PROFILE | MODE | IMAGE | SANDBOXFILE | CPUS | MEMORY | IDLE_MINUTES | SECRETS | NET_RULES | NO_NET | CUSTOM | MSB | MSB_HOME | MSB_LIBKRUNFW_PATH | REX | SSH_HOST | GUEST_USER | API_URL | TABS | ICON | REPOS | AGENT)
         [ "$k" = ICON ] && [ -n "${REX_MSB_ICON+set}" ] && continue
         eval "cur=\${REX_MSB_$k:-}"
         # shellcheck disable=SC2154
@@ -484,12 +486,20 @@ cleanup_new() {
 }
 
 cmd_new() {
-  local name="" backend="$BACKEND" profile="$PROFILE" mode="$MODE" image="$IMAGE"
+  local name="" backend="$BACKEND" profile="$PROFILE" mode="$MODE" image="" image_explicit=""
   local cpus="$CPUS" memory="$MEMORY" idle="$IDLE_MINUTES" custom="$CUSTOM"
   local repo="" agent="" task="" no_rex_session="" no_net="${REX_MSB_NO_NET:-}"
-  local secrets=() mounts=() net_rules=()
+  local secrets=() mounts=() net_rules=() files=() msb_args=()
   local s
 
+  if [ -n "${REX_MSB_SANDBOXFILE:-}" ]; then
+    local old_ifs=$IFS
+    IFS=';'
+    for s in $REX_MSB_SANDBOXFILE; do
+      [ -n "$s" ] && files+=("$s")
+    done
+    IFS=$old_ifs
+  fi
   if [ -n "${REX_MSB_SECRETS:-}" ]; then
     for s in $(printf '%s' "$REX_MSB_SECRETS" | tr '; ' '\n\n'); do
       [ -n "$s" ] && secrets+=("$s")
@@ -508,7 +518,8 @@ cmd_new() {
       --backend) backend=$2; shift ;;
       --profile) profile=$2; shift ;;
       --mode) mode=$2; shift ;;
-      --image) image=$2; shift ;;
+      --image) image=$2; image_explicit=1; shift ;;
+      --file | -f) files+=("$2"); shift ;;
       --cpus) cpus=$2; shift ;;
       --memory) memory=$2; shift ;;
       --idle) idle=$2; shift ;;
@@ -516,6 +527,7 @@ cmd_new() {
       --mount | -v) mounts+=("$2"); shift ;;
       --net-rule) net_rules+=("$2"); shift ;;
       --no-net) no_net=1 ;;
+      --msb-arg) msb_args+=("$2"); shift ;;
       --custom) custom=$2; shift ;;
       --repo) repo=$2; shift ;;
       --agent) agent=$2; shift ;;
@@ -541,6 +553,22 @@ cmd_new() {
   [ -z "$custom" ] || [ -f "$custom" ] || die "custom setup file not found: $custom"
   [ -z "$custom" ] || [ "$(wc -c <"$custom")" -le 65536 ] || die "custom setup file exceeds 64 KB: $custom"
 
+  # Expand leading ~/ on Sandboxfile paths and validate each exists.
+  local expanded_files=() f
+  for f in "${files[@]+"${files[@]}"}"; do
+    case "$f" in
+      \~/*) f="$HOME/${f#\~/}" ;;
+    esac
+    [ -f "$f" ] || die "Sandboxfile not found: $f"
+    expanded_files+=("$f")
+  done
+  files=("${expanded_files[@]+"${expanded_files[@]}"}")
+
+  # When no Sandboxfile is supplied, fall back to the configured default image.
+  if [ "${#files[@]}" -eq 0 ] && [ -z "$image_explicit" ]; then
+    image="$IMAGE"
+  fi
+
   need jq "$MSB"
   if [ "$backend" = cloud ] || [ "$mode" = rex-host ]; then
     need ssh ssh-keygen
@@ -554,7 +582,12 @@ cmd_new() {
   local t0
   t0=$(now_ms)
 
-  local create_args=(create "$image" --name "$name" --quiet --label rex-microsandbox=1 --label "rex-microsandbox.mode=$mode")
+  local create_args=(create)
+  for f in "${files[@]+"${files[@]}"}"; do
+    create_args+=(--file "$f")
+  done
+  [ -n "$image" ] && create_args+=("$image")
+  create_args+=(--name "$name" --quiet --label rex-microsandbox=1 --label "rex-microsandbox.mode=$mode")
   [ -n "$cpus" ] && create_args+=(--cpus "$cpus")
   [ -n "$memory" ] && create_args+=(--memory "$memory")
   if [ -n "$idle" ] && [ "$idle" != 0 ]; then
@@ -571,6 +604,9 @@ cmd_new() {
   done
   for s in "${net_rules[@]+"${net_rules[@]}"}"; do
     create_args+=(--net-rule "$s")
+  done
+  for s in "${msb_args[@]+"${msb_args[@]}"}"; do
+    create_args+=("$s")
   done
 
   N_NAME=$name
@@ -607,7 +643,13 @@ cmd_new() {
   if [ "$backend" = cloud ] || [ "$mode" = rex-host ]; then
     write_ssh_entry "$name" "$backend" "$slug" "$GUEST_USER"
   fi
-  write_session "$name" "$backend" "$profile" "$mode" "$image" "$slug" "$GUEST_USER"
+  local display_image="$image"
+  if [ -z "$display_image" ] && [ "${#files[@]}" -gt 0 ]; then
+    display_image=$(run_msb "$backend" "$profile" inspect "$name" --format json 2>/dev/null |
+      jq -r '.config.spec.image.Oci.reference // .config.spec.image.reference // .image // empty' 2>/dev/null || true)
+    [ -n "$display_image" ] || display_image="sandboxfile:$(basename "${files[0]}")"
+  fi
+  write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER"
 
   local rsid="" host=""
   if [ "$backend" = cloud ] || [ "$mode" = rex-host ]; then
@@ -641,7 +683,7 @@ cmd_new() {
       --arg name "$name" \
       --arg backend "$backend" \
       --arg mode "$mode" \
-      --arg image "$image" \
+      --arg image "$display_image" \
       --arg slug "$slug" \
       --arg host "$host" \
       --arg rsid "$rsid" \
@@ -651,7 +693,7 @@ cmd_new() {
        + (if $host != "" then {host: $host} else {} end)
        + (if $rsid != "" then {session_id: $rsid} else {} end)'
   else
-    echo "$name is ready ($backend, $mode, $image). Attach: rex-msb attach $name"
+    echo "$name is ready ($backend, $mode, $display_image). Attach: rex-msb attach $name"
   fi
 }
 

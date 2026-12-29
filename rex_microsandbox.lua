@@ -24,7 +24,9 @@ M.defaults = {
   backend = nil,             -- "local", "cloud", or "ask" (nil -> config/default: local)
   profile = nil,             -- optional msb backend profile (MSB_PROFILE)
   mode = nil,                -- "direct" (default, works on Rex 1.0 & 1.1) or "rex-host"
-  image = nil,               -- default OCI image (nil -> config/default: ubuntu)
+  image = nil,               -- default OCI image (nil -> picker unless sandboxfile is set)
+  sandboxfile = nil,         -- optional Sandboxfile path or list of YAML files (msb 0.8+ --file)
+  presets = nil,             -- optional list of named presets shown in New Session picker
   images = {                 -- quick-pick presets shown by New Session when image is chosen
     { id = "ubuntu", title = "Ubuntu", subtitle = "ubuntu (general Linux dev)" },
     { id = "python", title = "Python", subtitle = "python (Python runtime)" },
@@ -37,6 +39,7 @@ M.defaults = {
   secrets = nil,             -- table of "ENV@HOST[,HOST...]" strings or comma-separated string
   net_rules = nil,           -- table of "--net-rule" strings
   no_net = false,            -- pass --no-net on create
+  extra_args = nil,          -- optional table of raw extra flags forwarded to `msb create`
   custom = nil,              -- optional guest setup script for rex-host mode
   icon = "microsandbox",     -- Rex icon name (falls back gracefully on clients without it)
   keys = {                   -- false leaves an action unbound
@@ -150,6 +153,24 @@ function M.setup(opts)
     return { raw = out }
   end
 
+  local function normalize_files(val)
+    if val == nil then return {} end
+    if type(val) == "table" then
+      local out = {}
+      for _, item in ipairs(val) do
+        local s = trim(item)
+        if s ~= "" then out[#out + 1] = s end
+      end
+      return out
+    end
+    local out = {}
+    for part in tostring(val):gmatch("[^;]+") do
+      local s = trim(part)
+      if s ~= "" then out[#out + 1] = s end
+    end
+    return out
+  end
+
   local function common_flags(extra)
     local f = {}
     local function add(flag, value)
@@ -166,17 +187,76 @@ function M.setup(opts)
     add("--cpus", (extra and extra.cpus) or cfg.cpus)
     add("--memory", (extra and extra.memory) or cfg.memory)
     add("--idle", (extra and extra.idle_minutes) or cfg.idle_minutes)
-    add("--custom", cfg.custom)
-    if cfg.no_net then f[#f + 1] = "--no-net" end
+    add("--custom", (extra and extra.custom) or cfg.custom)
+    local no_net = cfg.no_net
+    if extra and extra.no_net ~= nil then no_net = extra.no_net end
+    if no_net then f[#f + 1] = "--no-net" end
+
+    for _, sf in ipairs(normalize_files(cfg.sandboxfile)) do
+      f[#f + 1] = "--file"
+      f[#f + 1] = sf
+    end
+    if extra then
+      for _, sf in ipairs(normalize_files(extra.sandboxfile or extra.files or extra.file)) do
+        f[#f + 1] = "--file"
+        f[#f + 1] = sf
+      end
+    end
+
     for _, sec in ipairs(normalize_list(cfg.secrets)) do
       f[#f + 1] = "--secret"
       f[#f + 1] = sec
     end
+    if extra and extra.secrets then
+      for _, sec in ipairs(normalize_list(extra.secrets)) do
+        f[#f + 1] = "--secret"
+        f[#f + 1] = sec
+      end
+    end
+
     for _, rule in ipairs(normalize_list(cfg.net_rules)) do
       f[#f + 1] = "--net-rule"
       f[#f + 1] = rule
     end
+    if extra and extra.net_rules then
+      for _, rule in ipairs(normalize_list(extra.net_rules)) do
+        f[#f + 1] = "--net-rule"
+        f[#f + 1] = rule
+      end
+    end
+
+    for _, raw in ipairs(normalize_list(cfg.extra_args)) do
+      f[#f + 1] = "--msb-arg"
+      f[#f + 1] = raw
+    end
+    if extra and extra.extra_args then
+      for _, raw in ipairs(normalize_list(extra.extra_args)) do
+        f[#f + 1] = "--msb-arg"
+        f[#f + 1] = raw
+      end
+    end
     return f
+  end
+
+  local function find_preset(id)
+    if not id or type(cfg.presets) ~= "table" then return nil end
+    for _, p in ipairs(cfg.presets) do
+      if p.id == id or p.name == id or p.title == id then return p end
+    end
+    return nil
+  end
+
+  local function merge_preset(base, preset)
+    local out = {}
+    if type(preset) == "table" then
+      for k, v in pairs(preset) do out[k] = v end
+    end
+    if type(base) == "table" then
+      for k, v in pairs(base) do
+        if v ~= nil and v ~= "" then out[k] = v end
+      end
+    end
+    return out
   end
 
   local function select_session(res)
@@ -244,8 +324,10 @@ function M.setup(opts)
     return choice
   end
 
-  local function pick_image()
-    if cfg.image and cfg.image ~= "" then return cfg.image end
+  local function pick_source()
+    if (cfg.image and cfg.image ~= "") or #(normalize_files(cfg.sandboxfile)) > 0 then
+      return { image = cfg.image }
+    end
     local items = {}
     for _, img in ipairs(cfg.images or {}) do
       items[#items + 1] = {
@@ -256,26 +338,40 @@ function M.setup(opts)
       }
     end
     items[#items + 1] = {
+      id = "__sandboxfile__",
+      title = "From Sandboxfile…",
+      subtitle = "Use a Sandboxfile or sandbox YAML config (msb 0.8+)",
+      icon = "document",
+    }
+    items[#items + 1] = {
       id = "__custom__",
       title = "Custom image…",
       subtitle = "Any OCI image (e.g. debian, rust:slim) or macos:sequoia",
       icon = "plus",
     }
     local choice = rex.ui.pick{
-      title = "Sandbox image",
-      placeholder = "Choose image",
+      title = "Sandbox image or Sandboxfile",
+      placeholder = "Choose image or Sandboxfile",
       items = items,
     }
     if not choice then return nil end
+    if choice == "__sandboxfile__" then
+      local typed = rex.ui.input{
+        title = "Sandboxfile path",
+        placeholder = "e.g. Sandboxfile or ~/sandboxes/dev.Sandboxfile",
+      }
+      if not typed or trim(typed) == "" then return nil end
+      return { file = trim(typed) }
+    end
     if choice == "__custom__" then
       local typed = rex.ui.input{
         title = "Image reference",
         placeholder = "e.g. ubuntu, python:3.12, ghcr.io/org/dev:latest",
       }
       if not typed or trim(typed) == "" then return nil end
-      return trim(typed)
+      return { image = trim(typed) }
     end
-    return choice
+    return { image = choice }
   end
 
   local AGENTS = {
@@ -286,13 +382,42 @@ function M.setup(opts)
 
   local function ask_new()
     local req = {}
-    if cfg.backend == "ask" then
+
+    if type(cfg.presets) == "table" and #cfg.presets > 0 then
+      local items = {}
+      for i, p in ipairs(cfg.presets) do
+        local pid = p.id or p.name or tostring(i)
+        local sub = p.subtitle
+        if not sub then
+          local parts = {}
+          if p.backend then parts[#parts + 1] = p.backend end
+          if p.sandboxfile then parts[#parts + 1] = type(p.sandboxfile) == "table" and p.sandboxfile[1] or p.sandboxfile end
+          if p.image then parts[#parts + 1] = p.image end
+          sub = table.concat(parts, " · ")
+        end
+        items[#items + 1] = {
+          id = pid,
+          title = p.title or pid,
+          subtitle = sub,
+          icon = p.sandboxfile and "document" or (p.backend == "cloud" and "server" or "package"),
+        }
+      end
+      items[#items + 1] = { id = "__custom__", title = "Custom…", subtitle = "Choose backend, image, or Sandboxfile manually", icon = "plus" }
+      local choice = rex.ui.pick{ title = "Microsandbox preset", placeholder = "Choose preset", items = items }
+      if not choice then return end
+      if choice ~= "__custom__" then
+        local preset = find_preset(choice)
+        if preset then req = merge_preset(req, preset) end
+      end
+    end
+
+    if not req.backend and cfg.backend == "ask" then
       req.backend = pick_backend()
       if not req.backend then return end
     end
 
     local projects = run({ "projects", "--json" }, 10)
-    if #(projects.repos or {}) > 0 then
+    if not req.repo and #(projects.repos or {}) > 0 then
       local items = {}
       for _, r in ipairs(projects.repos) do
         items[#items + 1] = { id = r, title = r:match("/(.+)$") or r, subtitle = r, icon = "folder" }
@@ -309,8 +434,12 @@ function M.setup(opts)
       if choice ~= "__none__" then req.repo = choice end
     end
 
-    req.image = pick_image()
-    if not req.image then return end
+    if not req.image and not req.file and not req.sandboxfile and not req.files then
+      local src = pick_source()
+      if not src then return end
+      if src.image then req.image = src.image end
+      if src.file then req.file = src.file end
+    end
 
     local name = rex.ui.input{
       title = "Sandbox name",
@@ -319,7 +448,7 @@ function M.setup(opts)
     if name == nil then return end
     req.name = trim(name)
 
-    if req.repo then
+    if req.repo and not req.agent then
       local agents = {}
       for _, a in ipairs(AGENTS) do
         if a.id == projects.agent then table.insert(agents, 1, a) else agents[#agents + 1] = a end
@@ -353,10 +482,12 @@ function M.setup(opts)
     title = TITLE .. "New Session",
     description = "Create a Microsandbox microVM (local or cloud) and open it in Rex.",
     category = cfg.category,
-    keywords = "microsandbox msb sandbox vm microvm local cloud new create",
+    keywords = "microsandbox msb sandbox sandboxfile preset vm microvm local cloud new create",
     args = {
       name = "string?",
+      preset = "string?",
       image = "string?",
+      file = "string?",
       backend = "string?",
       profile = "string?",
       mode = "string?",
@@ -367,7 +498,12 @@ function M.setup(opts)
     },
     run = function(_, args)
       args = args or {}
-      if args.name == nil and args.image == nil and args.backend == nil and args.repo == nil and args.mount == nil then
+      if args.preset and args.preset ~= "" then
+        local preset = find_preset(args.preset)
+        if not preset then error("rex-microsandbox: unknown preset: " .. tostring(args.preset), 0) end
+        return create_session(merge_preset(args, preset))
+      end
+      if args.name == nil and args.image == nil and args.file == nil and args.backend == nil and args.repo == nil and args.mount == nil then
         return ask_new()
       end
       return create_session(args)
@@ -495,13 +631,13 @@ function M.setup(opts)
       }
       if not choice then return end
       if choice == "__new__" then
-        local img = args.image or pick_image()
-        if not img then return end
+        local src = args.image and { image = args.image } or pick_source()
+        if not src then return end
         local name = rex.ui.input{ title = "Sandbox name", placeholder = "Leave blank for auto-generated" }
         if name == nil then return end
         local create_args = { "new", "--no-rex-session", "--json" }
         if trim(name) ~= "" then create_args[#create_args + 1] = trim(name) end
-        for _, f in ipairs(common_flags({ image = img })) do create_args[#create_args + 1] = f end
+        for _, f in ipairs(common_flags(src)) do create_args[#create_args + 1] = f end
         local res = run(create_args, 28)
         return open_tab_in_current_session(res.name, res.name)
       end
