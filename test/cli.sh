@@ -68,6 +68,9 @@ case "$cmd" in
     for a in "$@"; do case "$a" in -*) ;; *) name=$a ;; esac; done
     rm -f "$DB/$name.json"
     ;;
+  modify)
+    echo '{"modified":true}'
+    ;;
   exec)
     # Consume stdin so piped guest bundle uploads succeed.
     cat >/dev/null || true
@@ -184,3 +187,25 @@ grep -q -- "create --file $tmp/Sandboxfile --file $tmp/override.yaml --name sfbo
 grep -q -- '--trust-host-cas' "$MOCKDB/msb.log" || fail "--msb-arg not forwarded to msb create"
 run_cli delete sfbox --yes >/dev/null
 echo "ok (sandboxfile-and-extra-args)"
+
+# 8. Runtime modify (live secret, mount + restart, inline secret rejection) & browse JSON
+run_cli new modbox --image ubuntu --json >/dev/null
+if run_cli modify modbox --secret "TOKEN=leaked@api.example.com" >/dev/null 2>&1; then
+  fail "modify must reject inline secret values"
+fi
+run_cli modify modbox --secret "GITHUB_TOKEN@api.github.com" >/dev/null
+grep -q -- 'modify modbox --secret GITHUB_TOKEN@api.github.com' "$MOCKDB/msb.log" || fail "modify --secret not forwarded"
+run_cli modify modbox --mount "$tmp:/workspace/tmp:ro" --restart >/dev/null
+grep -q -- "modify modbox --volume $tmp:/workspace/tmp:ro --restart" "$MOCKDB/msb.log" || fail "modify --mount not forwarded"
+run_cli inspect modbox --json | jq -e '.name == "modbox"' >/dev/null || fail "inspect --json failed"
+run_cli delete modbox --yes >/dev/null
+
+mkdir -p "$tmp/browse-root/sub-a" "$tmp/browse-root/sub-b"
+printf 'x\n' >"$tmp/browse-root/Sandboxfile"
+b_dirs=$(run_cli browse "$tmp/browse-root")
+printf '%s' "$b_dirs" | jq -e '(.entries | length) == 2 and (.entries | all(.kind == "dir"))' >/dev/null ||
+  fail "browse dirs unexpected: $b_dirs"
+b_files=$(run_cli browse "$tmp/browse-root" --files)
+printf '%s' "$b_files" | jq -e '(.entries | length) == 3 and (.entries[2].name == "Sandboxfile")' >/dev/null ||
+  fail "browse --files unexpected: $b_files"
+echo "ok (modify-and-browse)"

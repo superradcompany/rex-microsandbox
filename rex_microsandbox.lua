@@ -46,6 +46,7 @@ M.defaults = {
     new = false,
     sessions = false,
     quick = false,
+    modify = false,
   },
 }
 
@@ -324,6 +325,84 @@ function M.setup(opts)
     return choice
   end
 
+  -- Interactive folder/file picker built on rex.ui.pick, plus native Finder dialog on macOS.
+  local function pick_path(opts_path)
+    opts_path = opts_path or {}
+    local kind = opts_path.kind or "folder" -- "folder" or "file"
+    local dir = opts_path.start_dir or HOME
+    local title_prefix = opts_path.title or (kind == "file" and "Choose file" or "Choose folder")
+    while true do
+      local args = { "browse", dir }
+      if kind == "file" then args[#args + 1] = "--files" end
+      local res = run(args, 10)
+      local cur = res.dir or dir
+      local items = {}
+      if res.finder then
+        items[#items + 1] = {
+          id = "__finder__",
+          title = kind == "file" and "Choose in Finder…" or "Choose folder in Finder…",
+          subtitle = "Open the native macOS dialog",
+          icon = "folder",
+        }
+      end
+      if kind == "folder" then
+        items[#items + 1] = {
+          id = "__select_cur__",
+          title = "Select this folder",
+          subtitle = cur,
+          icon = "plus",
+        }
+      end
+      items[#items + 1] = {
+        id = "__type__",
+        title = "Type path manually…",
+        subtitle = "Enter an absolute or ~/ path",
+        icon = "document",
+      }
+      if res.parent and res.parent ~= "" then
+        items[#items + 1] = {
+          id = "__parent__",
+          title = "..",
+          subtitle = res.parent,
+          icon = "folder",
+        }
+      end
+      for _, e in ipairs(res.entries or {}) do
+        items[#items + 1] = {
+          id = (e.kind == "dir" and "dir:" or "file:") .. e.path,
+          title = e.kind == "dir" and (e.name .. "/") or e.name,
+          subtitle = e.kind == "dir" and "Open folder" or e.path,
+          icon = e.kind == "dir" and "folder" or "document",
+        }
+      end
+      local choice = rex.ui.pick{
+        title = title_prefix .. " — " .. cur,
+        placeholder = "Filter folders or pick an action",
+        items = items,
+      }
+      if not choice then return nil end
+      if choice == "__finder__" then
+        local picked = run({ "pick-path", "--kind", kind, "--prompt", title_prefix }, 120)
+        local p = trim(picked.raw or "")
+        if p ~= "" then return p end
+      elseif choice == "__select_cur__" then
+        return cur
+      elseif choice == "__type__" then
+        local typed = rex.ui.input{
+          title = title_prefix,
+          placeholder = kind == "file" and "e.g. Sandboxfile or ~/sandboxes/dev.Sandboxfile" or "e.g. ~/code/my-project",
+        }
+        if typed and trim(typed) ~= "" then return trim(typed) end
+      elseif choice == "__parent__" then
+        dir = res.parent
+      elseif choice:sub(1, 4) == "dir:" then
+        dir = choice:sub(5)
+      elseif choice:sub(1, 5) == "file:" then
+        return choice:sub(6)
+      end
+    end
+  end
+
   local function pick_source()
     if (cfg.image and cfg.image ~= "") or #(normalize_files(cfg.sandboxfile)) > 0 then
       return { image = cfg.image }
@@ -340,7 +419,7 @@ function M.setup(opts)
     items[#items + 1] = {
       id = "__sandboxfile__",
       title = "From Sandboxfile…",
-      subtitle = "Use a Sandboxfile or sandbox YAML config (msb 0.8+)",
+      subtitle = "Browse or pick a Sandboxfile / YAML config (msb 0.8+)",
       icon = "document",
     }
     items[#items + 1] = {
@@ -356,12 +435,9 @@ function M.setup(opts)
     }
     if not choice then return nil end
     if choice == "__sandboxfile__" then
-      local typed = rex.ui.input{
-        title = "Sandboxfile path",
-        placeholder = "e.g. Sandboxfile or ~/sandboxes/dev.Sandboxfile",
-      }
-      if not typed or trim(typed) == "" then return nil end
-      return { file = trim(typed) }
+      local p = pick_path{ kind = "file", title = "Choose Sandboxfile" }
+      if not p then return nil end
+      return { file = p }
     end
     if choice == "__custom__" then
       local typed = rex.ui.input{
@@ -477,6 +553,194 @@ function M.setup(opts)
     return "package"
   end
 
+  local function plain_label(label)
+    label = tostring(label or "")
+    return (label:gsub("^[\128-\255]+%s+", ""))
+  end
+
+  -- Resolve the sandbox name of the current Rex session if it is a Microsandbox session.
+  local function current_sandbox_name(ctx, list)
+    if not ctx or not ctx.session_id or not rex.call then return nil end
+    local ok, slist = pcall(rex.call, "session.list", {})
+    if not ok or type(slist) ~= "table" then return nil end
+    local by_name = {}
+    for _, s in ipairs(list or {}) do by_name[s.name] = true end
+    for _, s in ipairs(slist.sessions or {}) do
+      if s.session_id == ctx.session_id then
+        local nm = plain_label(s.label)
+        if by_name[nm] then return nm end
+      end
+    end
+    return nil
+  end
+
+  local function ask_apply_mode(title)
+    return rex.ui.pick{
+      title = title or "When to apply change",
+      placeholder = "Restart now or apply on next start",
+      items = {
+        { id = "restart", title = "Restart sandbox now", subtitle = "Applies immediately (restarts the microVM)", icon = "terminal" },
+        { id = "next_start", title = "Apply on next start", subtitle = "Saves the change without interrupting running processes", icon = "clock" },
+      },
+    }
+  end
+
+  local function inspect_safe(name)
+    local ok, data = pcall(run, { "inspect", name, "--json" }, 15)
+    if ok and type(data) == "table" then return data end
+    return {}
+  end
+
+  local function modify_session(name)
+    local what = rex.ui.pick{
+      title = "Modify " .. name,
+      placeholder = "Choose what to change",
+      items = {
+        { id = "add_secret", title = "Add / Rotate Secret", subtitle = "Live — host-boundary ENV@HOST injection (no restart)", icon = "star" },
+        { id = "rm_secret", title = "Remove Secret", subtitle = "Live — stop injecting a secret", icon = "gear" },
+        { id = "add_mount", title = "Add Mount…", subtitle = "Browse host folder/file to mount into the sandbox", icon = "folder" },
+        { id = "rm_mount", title = "Remove Mount…", subtitle = "Unmount a configured guest path", icon = "folder" },
+        { id = "add_port", title = "Publish Port", subtitle = "Forward HOST:GUEST port into the sandbox", icon = "globe" },
+        { id = "rm_port", title = "Remove Port", subtitle = "Stop publishing a forwarded port", icon = "globe" },
+        { id = "resize", title = "Resize CPU / Memory", subtitle = "Live within max headroom, or restart to grow higher", icon = "gear" },
+        { id = "add_env", title = "Set Env Var", subtitle = "KEY=VALUE for future shells and commands", icon = "code" },
+        { id = "rm_env", title = "Remove Env Var", subtitle = "Unset a sandbox environment variable", icon = "code" },
+      },
+    }
+    if not what then return end
+
+    if what == "add_secret" then
+      local spec = rex.ui.input{
+        title = "Secret (ENV@HOST[,HOST...])",
+        placeholder = "e.g. GITHUB_TOKEN@api.github.com (value read from host env)",
+      }
+      if not spec or trim(spec) == "" then return end
+      return run({ "modify", name, "--secret", trim(spec) }, 28)
+    elseif what == "rm_secret" then
+      local info = inspect_safe(name)
+      local entries = info.config and info.config.spec and info.config.spec.network
+        and info.config.spec.network.secrets and info.config.spec.network.secrets.entries
+      local key
+      if type(entries) == "table" and #entries > 0 then
+        local items = {}
+        for _, e in ipairs(entries) do
+          if e.env_var then
+            items[#items + 1] = { id = e.env_var, title = e.env_var, subtitle = "Remove secret", icon = "star" }
+          end
+        end
+        if #items > 0 then
+          key = rex.ui.pick{ title = "Remove secret from " .. name, placeholder = "Choose secret", items = items }
+        end
+      end
+      if not key then
+        key = rex.ui.input{ title = "Secret name to remove", placeholder = "e.g. GITHUB_TOKEN" }
+      end
+      if not key or trim(key) == "" then return end
+      return run({ "modify", name, "--secret-rm", trim(key) }, 28)
+    elseif what == "add_mount" then
+      local kind = rex.ui.pick{
+        title = "Mount type",
+        placeholder = "Choose folder or file",
+        items = {
+          { id = "folder", title = "Host directory", subtitle = "Browse or pick a folder on your computer", icon = "folder" },
+          { id = "file", title = "Single host file", subtitle = "Browse or pick one file on your computer", icon = "document" },
+        },
+      }
+      if not kind then return end
+      local src = pick_path{ kind = kind, title = "Choose host " .. kind .. " to mount" }
+      if not src then return end
+      local base = src:match("([^/]+)$") or "mount"
+      local dst = rex.ui.input{
+        title = "Guest mount path",
+        placeholder = "/workspace/" .. base .. " (leave blank for default)",
+      }
+      if dst == nil then return end
+      dst = trim(dst)
+      if dst == "" then dst = "/workspace/" .. base end
+      local perm = rex.ui.pick{
+        title = "Mount access",
+        placeholder = "Read-write or read-only",
+        items = {
+          { id = "rw", title = "Read-write", subtitle = src .. " -> " .. dst, icon = "folder" },
+          { id = "ro", title = "Read-only (:ro)", subtitle = src .. " -> " .. dst .. " (read-only)", icon = "folder" },
+        },
+      }
+      if not perm then return end
+      local when = ask_apply_mode("Mounts require a restart")
+      if not when then return end
+      local spec = src .. ":" .. dst .. (perm == "ro" and ":ro" or "")
+      local flag = when == "restart" and "--restart" or "--next-start"
+      return run({ "modify", name, "--mount", spec, flag }, 28)
+    elseif what == "rm_mount" then
+      local info = inspect_safe(name)
+      local mounts = info.config and info.config.spec and info.config.spec.mounts
+      local guest
+      if type(mounts) == "table" and #mounts > 0 then
+        local items = {}
+        for _, m in ipairs(mounts) do
+          local inner = m.Bind or m.Named or m.Tmpfs or m.DiskImage or m
+          local g = inner and inner.guest
+          if g and g ~= "" then
+            items[#items + 1] = { id = g, title = g, subtitle = inner.host or inner.name or "mount", icon = "folder" }
+          end
+        end
+        if #items > 0 then
+          guest = rex.ui.pick{ title = "Remove mount from " .. name, placeholder = "Choose guest path", items = items }
+        end
+      end
+      if not guest then
+        guest = rex.ui.input{ title = "Guest mount path to remove", placeholder = "e.g. /workspace/repo" }
+      end
+      if not guest or trim(guest) == "" then return end
+      local when = ask_apply_mode("Removing a mount requires a restart")
+      if not when then return end
+      local flag = when == "restart" and "--restart" or "--next-start"
+      return run({ "modify", name, "--mount-rm", trim(guest), flag }, 28)
+    elseif what == "add_port" then
+      local mapping = rex.ui.input{ title = "Publish port", placeholder = "e.g. 8080:8080 or 127.0.0.1:3000:3000" }
+      if not mapping or trim(mapping) == "" then return end
+      local when = ask_apply_mode("Port changes require a restart")
+      if not when then return end
+      local flag = when == "restart" and "--restart" or "--next-start"
+      return run({ "modify", name, "--port", trim(mapping), flag }, 28)
+    elseif what == "rm_port" then
+      local mapping = rex.ui.input{ title = "Port mapping to remove", placeholder = "e.g. 8080:8080" }
+      if not mapping or trim(mapping) == "" then return end
+      local when = ask_apply_mode("Port changes require a restart")
+      if not when then return end
+      local flag = when == "restart" and "--restart" or "--next-start"
+      return run({ "modify", name, "--port-rm", trim(mapping), flag }, 28)
+    elseif what == "resize" then
+      local cpus = rex.ui.input{ title = "vCPUs (leave blank to keep current)", placeholder = "e.g. 4" }
+      if cpus == nil then return end
+      local mem = rex.ui.input{ title = "Memory (leave blank to keep current)", placeholder = "e.g. 4G" }
+      if mem == nil then return end
+      cpus = trim(cpus)
+      mem = trim(mem)
+      if cpus == "" and mem == "" then return end
+      local args = { "modify", name }
+      if cpus ~= "" then args[#args + 1] = "--cpus" args[#args + 1] = cpus end
+      if mem ~= "" then args[#args + 1] = "--memory" args[#args + 1] = mem end
+      local ok, res = pcall(run, args, 28)
+      if ok then return res end
+      -- If live resize exceeded boot-time ceiling, offer restart with raised ceiling.
+      local retry = ask_apply_mode("Exceeds live headroom — restart to resize?")
+      if not retry then return end
+      if cpus ~= "" then args[#args + 1] = "--max-cpus" args[#args + 1] = cpus end
+      if mem ~= "" then args[#args + 1] = "--max-memory" args[#args + 1] = mem end
+      args[#args + 1] = (retry == "restart" and "--restart" or "--next-start")
+      return run(args, 28)
+    elseif what == "add_env" then
+      local kv = rex.ui.input{ title = "Environment variable (KEY=VALUE)", placeholder = "e.g. NODE_ENV=development" }
+      if not kv or trim(kv) == "" then return end
+      return run({ "modify", name, "--env", trim(kv) }, 28)
+    elseif what == "rm_env" then
+      local k = rex.ui.input{ title = "Environment variable name to remove", placeholder = "e.g. NODE_ENV" }
+      if not k or trim(k) == "" then return end
+      return run({ "modify", name, "--env-rm", trim(k) }, 28)
+    end
+  end
+
   rex.action{
     name = PREFIX .. "new",
     title = TITLE .. "New Session",
@@ -564,6 +828,12 @@ function M.setup(opts)
             icon = "plus",
           },
           {
+            id = "modify",
+            title = "Modify…",
+            subtitle = "Add/remove secrets, mounts, ports, CPU/memory, or env vars",
+            icon = "gear",
+          },
+          {
             id = "sleep",
             title = "Sleep (Stop)",
             subtitle = "Stop the microVM while keeping its disk and state",
@@ -582,6 +852,8 @@ function M.setup(opts)
         return open_session(choice)
       elseif action == "tab" then
         return open_tab_in_current_session(choice, choice)
+      elseif action == "modify" then
+        return modify_session(choice)
       elseif action == "sleep" then
         run({ "sleep", choice }, 28)
       elseif action == "delete" then
@@ -642,6 +914,41 @@ function M.setup(opts)
         return open_tab_in_current_session(res.name, res.name)
       end
       return open_tab_in_current_session(choice, choice)
+    end,
+  }
+
+  rex.action{
+    name = PREFIX .. "modify",
+    title = TITLE .. "Modify Session…",
+    description = "Add or remove secrets, mounts, ports, CPU/memory, or env vars on a running or stopped microVM.",
+    category = cfg.category,
+    keywords = "microsandbox msb modify secret mount volume port resize cpu memory env",
+    args = { name = "string?" },
+    run = function(ctx, args)
+      args = args or {}
+      if args.name and args.name ~= "" then
+        return modify_session(args.name)
+      end
+      local list = run({ "list", "--json" }, 20)
+      local current = current_sandbox_name(ctx, list)
+      if current then
+        return modify_session(current)
+      end
+      if #list == 0 then
+        error("rex-microsandbox: no sandbox sessions found. Create one first with Microsandbox: New Session.", 0)
+      end
+      local items = {}
+      for _, s in ipairs(list) do
+        items[#items + 1] = {
+          id = s.name,
+          title = s.name,
+          subtitle = ("%s · %s · %s"):format(s.state or "unknown", s.backend or "local", s.image or "sandbox"),
+          icon = state_icon(s.state),
+        }
+      end
+      local choice = rex.ui.pick{ title = "Modify which sandbox?", placeholder = "Filter sandboxes", items = items }
+      if not choice then return end
+      return modify_session(choice)
     end,
   }
 

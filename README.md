@@ -42,8 +42,11 @@ Press **Shift+Cmd+P** in Rex and type `microsandbox` (or `msb`):
 | Action | What it does |
 |---|---|
 | **Microsandbox: New Session** | Pick a preset, image, or `Sandboxfile`, boot a microVM, and open its Rex session |
-| **Microsandbox: Sessions…** | Open, attach a tab here, sleep (`msb stop`), wake (`msb start`), or delete sandboxes |
+| **Microsandbox: Sessions…** | Open, attach a tab here, modify, sleep (`msb stop`), wake (`msb start`), or delete sandboxes |
+| **Microsandbox: Modify Session…** | Add/remove secrets (live), browse & mount host folders/files, publish ports, resize CPU/memory, or set env vars |
 | **Microsandbox: Quick Shell Tab** | Open a sandbox shell tab inside your current Rex session |
+
+*Tip:* Mounting a host folder/file or choosing a `Sandboxfile` includes an interactive folder browser right inside Rex (plus **Choose in Finder…** on macOS).
 
 Or from any terminal:
 
@@ -51,6 +54,8 @@ Or from any terminal:
 rex-msb new devbox --image ubuntu --cpus 2 --memory 2G
 rex-msb new devbox --file Sandboxfile
 rex-msb new cloud-dev --backend cloud --image python
+rex-msb modify devbox --secret GITHUB_TOKEN@api.github.com
+rex-msb modify devbox --mount ~/code/app:/workspace/app --restart
 rex-msb list
 rex-msb sleep devbox
 rex-msb wake devbox

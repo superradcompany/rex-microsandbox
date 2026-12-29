@@ -21,6 +21,8 @@
 #     --custom <path>            optional guest setup script (rex-host mode)
 #     --no-rex-session           create the sandbox without opening a Rex session
 #   rex-msb list               list managed sandboxes with live state
+#   rex-msb inspect <name>     inspect sandbox configuration and status [--json]
+#   rex-msb modify <name>      modify a sandbox live or on restart (secrets, mounts, ports, CPU/mem, env)
 #   rex-msb open <name>        open (and wake if stopped) a sandbox in Rex
 #   rex-msb wake <name>        start a stopped sandbox and refresh its SSH config
 #   rex-msb sleep <name>       stop a running sandbox (disk and state are preserved)
@@ -28,6 +30,8 @@
 #   rex-msb attach <name>      attach an interactive terminal to the sandbox
 #   rex-msb connect <name>     (SSH ProxyCommand) connect without waking sleeping sandboxes
 #   rex-msb state <name>       print live state: awake, asleep, busy, or gone
+#   rex-msb browse [dir]       list directory entries as JSON for Rex path picking [--files]
+#   rex-msb pick-path          open native macOS Finder dialog for a folder or file [--kind folder|file]
 #   rex-msb projects           list configured REPOS and default AGENT
 #   rex-msb tabs [--start]     (Rex 1.1+) keep new tabs/splits inside sandbox sessions
 #   rex-msb asleep <name>      (Rex 1.1+) interactive Enter-to-wake placeholder tab
@@ -124,7 +128,8 @@ die() { say "$*"; exit 1; }
 now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000' 2>/dev/null || echo "$(date +%s)000"; }
 need() { for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "missing required command: $c"; done; }
 valid_name() { printf '%s' "$1" | grep -Eq '^[a-z0-9][a-z0-9-]{0,30}$'; }
-valid_secret() { printf '%s' "$1" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*@[A-Za-z0-9.*,-]+$'; }
+# Matches ENV@HOST[,HOST...] and msb 0.8+ ENV[:OPTIONS]@HOST[,HOST...]; rejects inline ENV=VALUE@HOST.
+valid_secret() { printf '%s' "$1" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*(:[^=@[:space:]]+)?@[A-Za-z0-9.*,-]+$'; }
 session_file() { echo "$STATE/sessions/$1.json"; }
 field() { jq -r --arg k "$2" '.[$k] // empty' "$(session_file "$1")" 2>/dev/null; }
 have_session() { [ -f "$(session_file "$1")" ] || die "no Microsandbox session named $1. Run: rex-msb list"; }
@@ -913,6 +918,160 @@ cmd_connect() {
   exec_msb "$backend" "$profile" ssh serve "$name" --stdio
 }
 
+# ------------------------------------------------------------------------------------------------ inspect, modify, browse
+
+cmd_inspect() {
+  local name="" backend profile
+  for a in "$@"; do
+    case "$a" in
+      --json) JSON=1 ;;
+      *) name=$a ;;
+    esac
+  done
+  [ -n "$name" ] || die "usage: rex-msb inspect <name> [--json]"
+  have_session "$name"
+  backend=$(field "$name" backend)
+  profile=$(field "$name" profile)
+  if [ -n "$JSON" ]; then
+    run_msb "$backend" "$profile" inspect "$name" --format json
+  else
+    run_msb "$backend" "$profile" inspect "$name"
+  fi
+}
+
+cmd_modify() {
+  local name="" backend profile
+  local mod_args=()
+  local val
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) JSON=1; mod_args+=(--format json) ;;
+      --secret)
+        val=$2
+        valid_secret "$val" || die "invalid --secret '$val' (expected ENV[:OPTIONS]@HOST[,HOST...]; never inline raw values)"
+        mod_args+=(--secret "$val")
+        shift
+        ;;
+      --secret-rm) mod_args+=(--secret-rm "$2"); shift ;;
+      --mount | --volume | -v)
+        val=$2
+        case "$val" in
+          \~/*) val="$HOME/${val#\~/}" ;;
+        esac
+        mod_args+=(--volume "$val")
+        shift
+        ;;
+      --mount-rm | --volume-rm) mod_args+=(--volume-rm "$2"); shift ;;
+      --port | -p) mod_args+=(--port "$2"); shift ;;
+      --port-rm) mod_args+=(--port-rm "$2"); shift ;;
+      --cpus | -c) mod_args+=(--cpus "$2"); shift ;;
+      --max-cpus) mod_args+=(--max-cpus "$2"); shift ;;
+      --memory | -m) mod_args+=(--memory "$2"); shift ;;
+      --max-memory) mod_args+=(--max-memory "$2"); shift ;;
+      --root-disk) mod_args+=(--root-disk "$2"); shift ;;
+      --env | -e) mod_args+=(--env "$2"); shift ;;
+      --env-rm) mod_args+=(--env-rm "$2"); shift ;;
+      --workdir | -w) mod_args+=(--workdir "$2"); shift ;;
+      --restart | --next-start | --dry-run) mod_args+=("$1") ;;
+      -*) die "unknown modify option: $1" ;;
+      *) [ -z "$name" ] && name=$1 || die "unexpected argument: $1" ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] || die "usage: rex-msb modify <name> [--secret ...] [--mount ...] [--port ...] [--cpus ...] [--memory ...] [--env ...]"
+  [ "${#mod_args[@]}" -gt 0 ] || die "specify at least one change to apply"
+  have_session "$name"
+  backend=$(field "$name" backend)
+  profile=$(field "$name" profile)
+  run_msb "$backend" "$profile" modify "$name" "${mod_args[@]}"
+}
+
+# List a host directory as JSON for Rex's fuzzy picker path browser.
+cmd_browse() {
+  local dir="$HOME" include_files="" parent can_finder=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --files) include_files=1 ;;
+      *) dir=$1 ;;
+    esac
+    shift
+  done
+  case "$dir" in
+    \~) dir="$HOME" ;;
+    \~/*) dir="$HOME/${dir#\~/}" ;;
+  esac
+  [ -d "$dir" ] || die "directory not found: $dir"
+  dir=$(cd "$dir" 2>/dev/null && pwd) || die "cannot access directory: $dir"
+  parent=$(dirname "$dir")
+  [ "$parent" = "$dir" ] && parent=""
+  if [ "$(uname -s)" = Darwin ] && command -v osascript >/dev/null 2>&1; then
+    can_finder=true
+  fi
+
+  local entries
+  entries=$(
+    {
+      for p in "$dir"/*; do
+        [ -e "$p" ] || continue
+        local base
+        base=$(basename "$p")
+        if [ -d "$p" ]; then
+          jq -cn --arg n "$base" --arg p "$p" '{name: $n, path: $p, kind: "dir"}'
+        elif [ -n "$include_files" ] && [ -f "$p" ]; then
+          jq -cn --arg n "$base" --arg p "$p" '{name: $n, path: $p, kind: "file"}'
+        fi
+      done
+    } | jq -sc 'sort_by((if .kind == "dir" then 0 else 1 end), (.name | ascii_downcase))'
+  )
+  jq -cn --arg d "$dir" --arg p "$parent" --argjson f "$can_finder" --argjson e "${entries:-[]}" \
+    '{dir: $d, parent: $p, finder: $f, entries: $e}'
+}
+
+# Open native macOS Finder picker for a folder or file; prints POSIX path on stdout.
+cmd_pick_path() {
+  local kind="folder" prompt="Choose folder to mount in Microsandbox"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --kind) kind=$2; shift ;;
+      --prompt) prompt=$2; shift ;;
+      *) shift ;;
+    esac
+    shift
+  done
+  [ "$(uname -s)" = Darwin ] && command -v osascript >/dev/null 2>&1 ||
+    die "native file picker is only available on macOS"
+  local out
+  if [ "$kind" = file ]; then
+    out=$(osascript - "$prompt" <<'APPLESCRIPT' 2>/dev/null
+on run argv
+  set p to item 1 of argv
+  try
+    POSIX path of (choose file with prompt p)
+  on error number -128
+    return ""
+  end try
+end run
+APPLESCRIPT
+    ) || out=""
+  else
+    out=$(osascript - "$prompt" <<'APPLESCRIPT' 2>/dev/null
+on run argv
+  set p to item 1 of argv
+  try
+    POSIX path of (choose folder with prompt p)
+  on error number -128
+    return ""
+  end try
+end run
+APPLESCRIPT
+    ) || out=""
+  fi
+  # Strip trailing slash except for root "/".
+  out=${out%/}
+  [ -z "$out" ] && return 0
+  printf '%s\n' "$out"
+}
+
 # ------------------------------------------------------------------------------------------------ sleep, delete
 
 cmd_sleep() {
@@ -1080,6 +1239,10 @@ cmd=${1:-help}
 case "$cmd" in
   new) cmd_new "$@" ;;
   list | ls) cmd_list "$@" ;;
+  inspect) cmd_inspect "$@" ;;
+  modify) cmd_modify "$@" ;;
+  browse) cmd_browse "$@" ;;
+  pick-path) cmd_pick_path "$@" ;;
   open | wake)
     case " $* " in
       *" --here "*) cmd_wake_here "${1:-}" ;;

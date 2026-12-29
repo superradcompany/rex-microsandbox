@@ -36,15 +36,15 @@ local M = dofile(a.plugin)
 M.setup{ cli = a.cli or "rex-msb", backend = a.backend, image = a.image }
 rex.action = real_action
 
-for _, n in ipairs({ "msb_new", "msb_sessions", "msb_quick" }) do
+for _, n in ipairs({ "msb_new", "msb_sessions", "msb_quick", "msb_modify" }) do
   assert(actions[n], "missing action " .. n)
 end
 local count = 0
 for _ in pairs(actions) do count = count + 1 end
-assert(count == 3, "expected 3 actions, got " .. count)
+assert(count == 4, "expected 4 actions, got " .. count)
 
 if not a.action then
-  print("ok: 3 actions defined")
+  print("ok: 4 actions defined")
   return
 end
 
