@@ -140,6 +140,10 @@ msb_home_dir() {
   printf '%s' "${REX_MSB_MSB_HOME:-${MSB_HOME:-$HOME/.microsandbox}}"
 }
 
+msb_config_file() {
+  printf '%s' "${MSB_CONFIG_PATH:-$(msb_home_dir)/config.json}"
+}
+
 MSB_DEST_FLAGS=""
 msb_supports_dest_flags() {
   if [ -z "$MSB_DEST_FLAGS" ]; then
@@ -210,7 +214,7 @@ resolve_profile_backend() { # profile fallback_backend
     local) printf 'local'; return 0 ;;
     cloud | remote) printf 'cloud'; return 0 ;;
   esac
-  cfg="$(msb_home_dir)/config.json"
+  cfg=$(msb_config_file)
   if [ -f "$cfg" ]; then
     kind=$(jq -r --arg p "$p" '.profiles[$p].backend // empty' "$cfg" 2>/dev/null)
     case "$kind" in
@@ -231,40 +235,48 @@ msb_status_norm() {
   esac
 }
 
-is_not_found_error() {
-  printf '%s' "$1" | grep -Eiq 'not found|does not exist|no such sandbox|sandbox_not_found|status 404|HTTP 404'
+# Match ONLY sandbox-specific absence errors (never missing profiles, binaries, or files).
+is_sandbox_not_found_error() {
+  printf '%s' "$1" | grep -Eiq 'sandbox[_[:space:]]+[^[:cntrl:]]*not found|sandbox_not_found|no such sandbox|sandbox[_[:space:]]+[^[:cntrl:]]*does not exist'
 }
 
-# Inspect live sandbox state, distinguishing true "gone" (not found) from transient errors ("unknown").
-msb_state() { # name backend profile
+# Inspect live sandbox state in the current shell (sets MSB_STATE and LAST_ERR without a subshell).
+MSB_STATE=""
+msb_state_into() { # name backend profile
   local name=$1 backend=$2 profile=$3 out errfile err st
+  MSB_STATE="unknown"
   LAST_ERR=""
   errfile=$(mktemp "${TMPDIR:-/tmp}/rex-msb-state.XXXXXX")
   if out=$(run_msb "$backend" "$profile" inspect "$name" --format json 2>"$errfile"); then
     rm -f "$errfile"
     st=$(printf '%s' "$out" | jq -r '.status // empty' 2>/dev/null)
     if [ -n "$st" ]; then
-      msb_status_norm "$st"
+      MSB_STATE=$(msb_status_norm "$st")
     else
       LAST_ERR="unexpected inspect output for $name"
-      echo unknown
+      MSB_STATE="unknown"
     fi
     return 0
   fi
   err=$(tail -3 "$errfile" 2>/dev/null | tr '\n' ' ')
   rm -f "$errfile"
-  if is_not_found_error "$err"; then
-    echo gone
+  if is_sandbox_not_found_error "$err"; then
+    MSB_STATE="gone"
   else
     LAST_ERR=${err:-"could not inspect $name"}
-    echo unknown
+    MSB_STATE="unknown"
   fi
 }
 
-# Resolve cloud API (url, bearer token) from env or ~/.microsandbox/config.json profile.
+msb_state() { # name backend profile
+  msb_state_into "$1" "$2" "$3"
+  printf '%s\n' "$MSB_STATE"
+}
+
+# Resolve cloud API (url, bearer token) from env or msb config.json profile (no eval).
 resolve_cloud_api_auth() { # profile -> prints "<url>\t<key>"
-  local prof=$1 cfg url="" ref="" key=""
-  cfg="$(msb_home_dir)/config.json"
+  local prof=$1 cfg url="" ref="" key="" varname=""
+  cfg=$(msb_config_file)
   if [ -f "$cfg" ]; then
     local target="$prof"
     [ -n "$target" ] || target=$(jq -r '.active_profile // empty' "$cfg" 2>/dev/null)
@@ -273,8 +285,10 @@ resolve_cloud_api_auth() { # profile -> prints "<url>\t<key>"
       ref=$(jq -r --arg p "$target" '.profiles[$p].api_key_ref // empty' "$cfg" 2>/dev/null)
       case "$ref" in
         env:*)
-          local varname=${ref#env:}
-          eval "key=\${$varname:-}"
+          varname=${ref#env:}
+          if printf '%s' "$varname" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; then
+            key=${!varname:-}
+          fi
           ;;
         inline:*)
           key=${ref#inline:}
@@ -351,10 +365,14 @@ EOF
   fi
 }
 
-write_session() { # name backend profile mode image slug user [rex_session_id] [rex_host_id]
+write_session() { # name backend profile mode image slug user [rex_session_id] [rex_host_id] [rex_block_ids_json]
   local name=$1 backend=$2 profile=$3 mode=$4 image=$5 slug=$6 user=$7
   local rsid=${8:-$(field "$name" rex_session_id)}
   local rhid=${9:-$(field "$name" rex_host_id)}
+  local rbids=${10:-}
+  if [ -z "$rbids" ]; then
+    rbids=$(jq -c '.rex_block_ids // []' "$(session_file "$name")" 2>/dev/null || echo '[]')
+  fi
   local created now
   created=$(field "$name" created)
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -368,10 +386,20 @@ write_session() { # name backend profile mode image slug user [rex_session_id] [
     --arg user "$user" \
     --arg rsid "$rsid" \
     --arg rhid "$rhid" \
+    --argjson rbids "${rbids:-[]}" \
     --arg created "${created:-$now}" \
     '{name: $name, backend: $backend, profile: $profile, mode: $mode, image: $image, slug: $slug, user: $user,
-      rex_session_id: $rsid, rex_host_id: $rhid, created: $created}' \
+      rex_session_id: $rsid, rex_host_id: $rhid, rex_block_ids: $rbids, created: $created}' \
     >"$(session_file "$name").tmp" && mv "$(session_file "$name").tmp" "$(session_file "$name")"
+}
+
+append_rex_block_id() { # name block_id
+  local name=$1 bid=$2 cur
+  [ -n "$bid" ] || return 0
+  cur=$(jq -c --arg b "$bid" '((.rex_block_ids // []) + [$b]) | unique' "$(session_file "$name")" 2>/dev/null || echo '[]')
+  write_session "$name" "$(field "$name" backend)" "$(field "$name" profile)" "$(field "$name" mode)" \
+    "$(field "$name" image)" "$(field "$name" slug)" "$(field "$name" user)" \
+    "$(field "$name" rex_session_id)" "$(field "$name" rex_host_id)" "$cur"
 }
 
 # ------------------------------------------------------------------------------------------------ Rex helpers
@@ -401,15 +429,21 @@ rex_session_exists() { # session_id
 }
 
 # Direct-mode session: lives on the local Rex server and works on both Rex 1.0 and 1.1.
+# Reuses an existing session only if one of our persisted sandbox blocks is still alive;
+# if the user closed our block while keeping unrelated terminals open, opens a new sandbox tab.
 rex_open_direct_session() { # name
-  local name=$1 sid r cmd
+  local name=$1 sid r cmd blocks_json owned_ids live_owned new_bid
   sid=$(field "$name" rex_session_id)
+  owned_ids=$(jq -c '.rex_block_ids // []' "$(session_file "$name")" 2>/dev/null || echo '[]')
   if [ -n "$sid" ] && rex_session_exists "$sid"; then
-    local blocks
-    blocks=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$sid" '{session_id: $s}')" 2>/dev/null | jq '.blocks | length' 2>/dev/null)
-    if [ "${blocks:-0}" -gt 0 ]; then
-      echo "$sid"
-      return 0
+    blocks_json=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$sid" '{session_id: $s}')" 2>/dev/null || echo '')
+    if printf '%s' "$blocks_json" | jq -e 'type == "object" and (.blocks | type == "array")' >/dev/null 2>&1; then
+      live_owned=$(printf '%s' "$blocks_json" | jq --argjson ids "$owned_ids" \
+        '[.blocks[]? | select(.block_id as $b | ($ids | index($b)) != null)] | length' 2>/dev/null || echo 0)
+      if [ "${live_owned:-0}" -gt 0 ]; then
+        echo "$sid"
+        return 0
+      fi
     fi
   else
     sid=""
@@ -422,6 +456,8 @@ rex_open_direct_session() { # name
       say "could not open window in Rex session $name: $(printf '%s' "$r" | tail -1)"
       return 1
     }
+    new_bid=$(printf '%s' "$r" | jq -r '.block_ids[0] // empty' 2>/dev/null)
+    append_rex_block_id "$name" "$new_bid" >/dev/null 2>&1 || true
     echo "$sid"
     return 0
   fi
@@ -430,11 +466,13 @@ rex_open_direct_session() { # name
     say "could not create Rex session $name: $(printf '%s' "$r" | tail -1)"
     return 1
   }
+  new_bid=$(printf '%s' "$r" | jq -r '.initial_windows[0].block_ids[0] // empty' 2>/dev/null)
+  append_rex_block_id "$name" "$new_bid" >/dev/null 2>&1 || true
   printf '%s' "$r" | jq -r '.session_id // empty'
 }
 
 rex_open_host_tab() { # name hostid
-  local name=$1 hid=$2 sid r t0 layout
+  local name=$1 hid=$2 sid r t0 layout new_bid
   sid=$(field "$name" rex_session_id)
   if [ -n "$sid" ] && rex_session_exists "$sid"; then
     local on_host
@@ -451,11 +489,15 @@ rex_open_host_tab() { # name hostid
   while :; do
     if [ -n "$sid" ]; then
       r=$("$REX" api call session.new_window "$(jq -cn --arg s "$sid" --argjson l "$layout" '{session_id: $s, layout: $l, focus: true}')" 2>&1) && {
+        new_bid=$(printf '%s' "$r" | jq -r '.block_ids[0] // empty' 2>/dev/null)
+        append_rex_block_id "$name" "$new_bid" >/dev/null 2>&1 || true
         echo "$sid"
         return 0
       }
     else
       r=$("$REX" api call session.create "$(jq -cn --arg n "$(rex_label "$name")" --argjson l "$layout" '{label: $n, initial_windows: [{layout: $l}]}')" 2>&1) && {
+        new_bid=$(printf '%s' "$r" | jq -r '.initial_windows[0].block_ids[0] // empty' 2>/dev/null)
+        append_rex_block_id "$name" "$new_bid" >/dev/null 2>&1 || true
         printf '%s' "$r" | jq -r '.session_id // empty'
         return 0
       }
@@ -466,14 +508,14 @@ rex_open_host_tab() { # name hostid
   done
 }
 
-# Safely clean up only Rex blocks/sessions/hosts owned by this sandbox.
-# Never kills a session that contains unrelated blocks or an unverified label match.
+# Safely clean up only Rex blocks/sessions/hosts with verified ID ownership.
+# Never matches blocks by label, never kills a session with unrelated blocks or malformed API responses.
 rex_forget_session() { # name
-  local name=$1 hid sid blocks_json total owned bid
+  local name=$1 hid sid owned_ids blocks_json total owned bid
   hid=$(field "$name" rex_host_id)
   sid=$(field "$name" rex_session_id)
+  owned_ids=$(jq -c '.rex_block_ids // []' "$(session_file "$name")" 2>/dev/null || echo '[]')
 
-  # Close owned remote blocks in any session if we registered a host, without killing mixed sessions.
   if [ -z "$hid" ]; then
     hid=$("$REX" api call hosts.list 2>/dev/null | jq -r --arg e "ssh://$name.msb" \
       '[.hosts[]? | select((.endpoints // []) | index($e) != null) | .id][0] // empty')
@@ -482,6 +524,7 @@ rex_forget_session() { # name
     local s
     for s in $("$REX" api call session.list 2>/dev/null | jq -r '.sessions[]?.session_id'); do
       blocks_json=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$s" '{session_id: $s}')" 2>/dev/null) || continue
+      printf '%s' "$blocks_json" | jq -e 'type == "object" and (.blocks | type == "array")' >/dev/null 2>&1 || continue
       for bid in $(printf '%s' "$blocks_json" | jq -r --arg h "$hid" '.blocks[]? | select(.host == $h) | .block_id'); do
         "$REX" api call block.close "$(jq -cn --arg s "$s" --arg b "$bid" '{session_id: $s, block_id: $b}')" >/dev/null 2>&1 || true
       done
@@ -489,17 +532,18 @@ rex_forget_session() { # name
     "$REX" api call hosts.remove "$(jq -cn --arg i "$hid" '{id: $i}')" >/dev/null 2>&1 || true
   fi
 
-  # Only touch the persisted session_id we created; kill it solely when no unrelated blocks remain.
   if [ -n "$sid" ] && rex_session_exists "$sid"; then
     blocks_json=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$sid" '{session_id: $s}')" 2>/dev/null) || return 0
-    total=$(printf '%s' "$blocks_json" | jq '.blocks | length' 2>/dev/null || echo 0)
-    owned=$(printf '%s' "$blocks_json" | jq --arg n "$name" --arg h "${hid:-}" \
-      '[.blocks[]? | select((.label == $n) or (.label == ("Asleep " + $n)) or (.label == ("Waking " + $n)) or ($h != "" and .host == $h))] | length' 2>/dev/null || echo 0)
-    if [ "${total:-0}" -eq "${owned:-0}" ]; then
+    # Abort safely if response is malformed so we never kill on 0 == 0 fallback.
+    printf '%s' "$blocks_json" | jq -e 'type == "object" and (.blocks | type == "array")' >/dev/null 2>&1 || return 0
+    total=$(printf '%s' "$blocks_json" | jq '.blocks | length')
+    owned=$(printf '%s' "$blocks_json" | jq --argjson ids "$owned_ids" --arg h "${hid:-}" \
+      '[.blocks[]? | select((.block_id as $b | ($ids | index($b)) != null) or ($h != "" and .host == $h))] | length')
+    if [ "$total" -gt 0 ] && [ "$total" -eq "$owned" ]; then
       "$REX" kill "$sid" >/dev/null 2>&1 || true
-    else
-      for bid in $(printf '%s' "$blocks_json" | jq -r --arg n "$name" --arg h "${hid:-}" \
-        '.blocks[]? | select((.label == $n) or (.label == ("Asleep " + $n)) or (.label == ("Waking " + $n)) or ($h != "" and .host == $h)) | .block_id'); do
+    elif [ "$owned" -gt 0 ]; then
+      for bid in $(printf '%s' "$blocks_json" | jq -r --argjson ids "$owned_ids" --arg h "${hid:-}" \
+        '.blocks[]? | select((.block_id as $b | ($ids | index($b)) != null) or ($h != "" and .host == $h)) | .block_id'); do
         "$REX" api call block.close "$(jq -cn --arg s "$sid" --arg b "$bid" '{session_id: $s, block_id: $b}')" >/dev/null 2>&1 || true
       done
     fi
@@ -564,7 +608,7 @@ cmd_backends() {
   [ "${1:-}" = --json ] && JSON=1
   local cfg cloud_ready=false profiles='[]'
   [ -n "${MSB_API_KEY:-}" ] && cloud_ready=true
-  cfg="$(msb_home_dir)/config.json"
+  cfg=$(msb_config_file)
   if [ -f "$cfg" ]; then
     profiles=$(jq -c '[(.profiles // {}) | to_entries[] | {name: .key, backend: (.value.backend // "local"), url: (.value.url // "")}]' "$cfg" 2>/dev/null || echo '[]')
     if printf '%s' "$profiles" | jq -e 'any(.[]; .backend == "cloud" or .backend == "remote")' >/dev/null 2>&1; then
@@ -638,7 +682,8 @@ cleanup_new() {
 }
 
 cmd_new() {
-  local name="" backend="$BACKEND" profile="$PROFILE" mode="$MODE" image="" image_explicit=""
+  local name="" backend="$BACKEND" profile="$PROFILE" backend_explicit="" profile_explicit=""
+  local mode="$MODE" image="" image_explicit=""
   local cpus="$CPUS" memory="$MEMORY" idle="$IDLE_MINUTES" custom="$CUSTOM"
   local repo="" agent="" task="" no_rex_session="" no_net="${REX_MSB_NO_NET:-}"
   local secrets=() mounts=() net_rules=() files=() msb_args=()
@@ -667,8 +712,9 @@ cmd_new() {
     case "$1" in
       --json) JSON=1 ;;
       --no-rex-session) no_rex_session=1 ;;
-      --backend) backend=$2; shift ;;
-      --profile) profile=$2; shift ;;
+      --backend) backend=$2; backend_explicit=1; shift ;;
+      --profile) profile=$2; profile_explicit=1; shift ;;
+      --no-profile) profile=""; profile_explicit=1 ;;
       --mode) mode=$2; shift ;;
       --image) image=$2; image_explicit=1; shift ;;
       --file | -f) files+=("$2"); shift ;;
@@ -690,6 +736,10 @@ cmd_new() {
     shift
   done
 
+  # An explicit --backend without --profile clears any saved default PROFILE so Local never routes to a cloud profile.
+  if [ -n "$backend_explicit" ] && [ -z "$profile_explicit" ]; then
+    profile=""
+  fi
   if [ -n "$profile" ]; then
     backend=$(resolve_profile_backend "$profile" "$backend")
   fi
@@ -924,14 +974,16 @@ cmd_wake() {
   user=$(field "$name" user)
   rhid=$(field "$name" rex_host_id)
 
-  was=$(msb_state "$name" "$backend" "$profile")
+  msb_state_into "$name" "$backend" "$profile"
+  was=$MSB_STATE
   [ "$was" != gone ] || die "sandbox $name no longer exists. Remove it with: rex-msb delete $name --yes"
   [ "$was" != unknown ] || die "could not check $name: ${LAST_ERR:-backend unreachable}"
   if [ "$was" != awake ]; then
     run_msb "$backend" "$profile" start --quiet "$name" >/dev/null 2>&1 ||
       run_msb "$backend" "$profile" start "$name" >/dev/null || die "could not start $name"
   fi
-  st=$(msb_state "$name" "$backend" "$profile")
+  msb_state_into "$name" "$backend" "$profile"
+  st=$MSB_STATE
   [ "$st" = awake ] || die "$name is in state $st after start${LAST_ERR:+ ($LAST_ERR)}"
 
   if [ "$backend" = cloud ] && { [ "$mode" = rex-host ] || [ "$CLOUD_DIRECT_SSH" = openssh ]; }; then
@@ -1024,7 +1076,8 @@ cmd_attach() {
   profile=$(field "$name" profile)
   slug=$(field "$name" slug)
 
-  st=$(msb_state "$name" "$backend" "$profile")
+  msb_state_into "$name" "$backend" "$profile"
+  st=$MSB_STATE
   [ "$st" != gone ] || die "sandbox $name no longer exists. Remove it with: rex-msb delete $name --yes"
   [ "$st" != unknown ] || die "could not reach $name: ${LAST_ERR:-backend error}"
   if [ "$st" != awake ]; then
@@ -1072,7 +1125,8 @@ cmd_connect() {
     fi
   fi
 
-  st=$(msb_state "$name" "$backend" "$profile")
+  msb_state_into "$name" "$backend" "$profile"
+  st=$MSB_STATE
   case "$st" in
     awake)
       rm -f "$no"
@@ -1162,9 +1216,9 @@ cmd_modify() {
   run_msb "$backend" "$profile" modify "$name" "${mod_args[@]}"
 }
 
-# List a host directory as JSON in a single streamed jq pass (safe for large directories).
+# Fast, bounded directory listing as JSON (zero per-entry process forks).
 cmd_browse() {
-  local dir="$HOME" include_files="" parent can_finder=false limit=200
+  local dir="$HOME" include_files=0 parent can_finder=false limit=200
   while [ $# -gt 0 ]; do
     case "$1" in
       --files) include_files=1 ;;
@@ -1185,27 +1239,75 @@ cmd_browse() {
     can_finder=true
   fi
 
-  local p base
+  if command -v perl >/dev/null 2>&1; then
+    perl -e '
+      use strict; use warnings;
+      my ($dir, $inc, $lim) = @ARGV;
+      opendir(my $dh, $dir) or exit 1;
+      my (@dirs, @files);
+      my $total = 0;
+      my $scan_cap = ($lim * 20) > 4000 ? ($lim * 20) : 4000;
+      while (defined(my $name = readdir($dh))) {
+        next if $name =~ /^\./;
+        my $p = ($dir eq "/" ? "/$name" : "$dir/$name");
+        if (-d $p) {
+          $total++;
+          push @dirs, [$name, $p] if @dirs < $scan_cap;
+        } elsif ($inc && -f $p) {
+          $total++;
+          push @files, [$name, $p] if @files < $scan_cap;
+        }
+      }
+      closedir($dh);
+      @dirs = sort { lc($a->[0]) cmp lc($b->[0]) } @dirs;
+      @files = sort { lc($a->[0]) cmp lc($b->[0]) } @files;
+      my $emitted = 0;
+      for my $e (@dirs) {
+        last if $emitted >= $lim;
+        print "dir\t$e->[0]\t$e->[1]\0";
+        $emitted++;
+      }
+      for my $e (@files) {
+        last if $emitted >= $lim;
+        print "file\t$e->[0]\t$e->[1]\0";
+        $emitted++;
+      }
+      print "TOTAL\t$total\0";
+    ' "$dir" "$include_files" "$limit" | jq -Rs \
+      --arg d "$dir" --arg p "$parent" --argjson f "$can_finder" --argjson lim "$limit" '
+      split("\u0000")[:-1] as $rows
+      | ($rows | map(select(startswith("TOTAL\t"))) | .[0] // "TOTAL\t0" | split("\t")[1] | tonumber) as $total
+      | ($rows | map(select(startswith("TOTAL\t") | not) | split("\t") | select(length >= 3)
+          | {kind: .[0], name: .[1], path: (.[2:] | join("\t"))})) as $entries
+      | {dir: $d, parent: $p, finder: $f, total: $total, truncated: ($total > ($entries | length)), entries: $entries}
+    '
+    return 0
+  fi
+
+  # Fallback without perl: parameter expansion (no basename forks) with bounded scan.
+  local p base count=0
   {
     for p in "$dir"/*; do
       [ -e "$p" ] || continue
-      base=$(basename "$p")
+      base=${p##*/}
       if [ -d "$p" ]; then
-        printf 'dir\t%s\t%s\0' "$base" "$p"
-      elif [ -n "$include_files" ] && [ -f "$p" ]; then
-        printf 'file\t%s\t%s\0' "$base" "$p"
+        count=$((count + 1))
+        [ "$count" -le "$limit" ] && printf 'dir\t%s\t%s\0' "$base" "$p"
+      elif [ "$include_files" = 1 ] && [ -f "$p" ]; then
+        count=$((count + 1))
+        [ "$count" -le "$limit" ] && printf 'file\t%s\t%s\0' "$base" "$p"
       fi
+      [ "$count" -gt $((limit * 5)) ] && break
     done
-    printf 'END'
+    printf 'TOTAL\t%s\0' "$count"
   } | jq -Rs \
-    --arg d "$dir" \
-    --arg p "$parent" \
-    --argjson f "$can_finder" \
-    --argjson lim "$limit" '
-    (split("\u0000")[:-1]
-      | map(split("\t") | select(length >= 3) | {kind: .[0], name: .[1], path: (.[2:] | join("\t"))})
-      | sort_by((if .kind == "dir" then 0 else 1 end), (.name | ascii_downcase))) as $all
-    | {dir: $d, parent: $p, finder: $f, total: ($all | length), truncated: (($all | length) > $lim), entries: ($all[:$lim])}
+    --arg d "$dir" --arg p "$parent" --argjson f "$can_finder" '
+    split("\u0000")[:-1] as $rows
+    | ($rows | map(select(startswith("TOTAL\t"))) | .[0] // "TOTAL\t0" | split("\t")[1] | tonumber) as $total
+    | ($rows | map(select(startswith("TOTAL\t") | not) | split("\t") | select(length >= 3)
+        | {kind: .[0], name: .[1], path: (.[2:] | join("\t"))})
+        | sort_by((if .kind == "dir" then 0 else 1 end), (.name | ascii_downcase))) as $entries
+    | {dir: $d, parent: $p, finder: $f, total: $total, truncated: ($total > ($entries | length)), entries: $entries}
   '
 }
 
@@ -1288,18 +1390,20 @@ cmd_delete() {
   backend=$(field "$name" backend)
   profile=$(field "$name" profile)
 
-  errfile=$(mktemp "${TMPDIR:-/tmp}/rex-msb-rm.XXXXXX")
-  if ! run_msb "$backend" "$profile" rm --force "$name" >/dev/null 2>"$errfile"; then
-    err=$(tail -3 "$errfile" 2>/dev/null | tr '\n' ' ')
-    rm -f "$errfile"
-    if [ -z "$force_local" ] && ! is_not_found_error "$err"; then
-      st=$(msb_state "$name" "$backend" "$profile")
-      if [ "$st" != gone ]; then
-        die "could not delete $name (metadata kept so the sandbox is not orphaned): ${err:-msb rm failed}. Pass --force-local to remove local metadata only"
+  if [ -z "$force_local" ]; then
+    errfile=$(mktemp "${TMPDIR:-/tmp}/rex-msb-rm.XXXXXX")
+    if ! run_msb "$backend" "$profile" rm --force "$name" >/dev/null 2>"$errfile"; then
+      err=$(tail -3 "$errfile" 2>/dev/null | tr '\n' ' ')
+      rm -f "$errfile"
+      if ! is_sandbox_not_found_error "$err"; then
+        msb_state_into "$name" "$backend" "$profile"
+        if [ "$MSB_STATE" != gone ]; then
+          die "could not delete $name (metadata kept so the sandbox is not orphaned): ${err:-msb rm failed}. Pass --force-local to remove local metadata only"
+        fi
       fi
+    else
+      rm -f "$errfile"
     fi
-  else
-    rm -f "$errfile"
   fi
 
   use_rex && rex_forget_session "$name"

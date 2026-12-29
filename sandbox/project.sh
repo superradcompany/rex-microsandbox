@@ -71,6 +71,13 @@ if [ -n "$repo" ]; then
   fi
 fi
 
+if [ -f "$C/custom-done" ]; then
+  custom_rc=$(cat "$C/custom-done" 2>/dev/null || echo 0)
+  if [ "$custom_rc" != 0 ]; then
+    printf '  [rex-msb] warning: custom.sh exited with code %s (see /tmp/rex-msb-custom.log)\n' "$custom_rc"
+  fi
+fi
+
 [ "$agent" = shell ] && open_shell
 
 if [ -f "$C/custom.sh" ] && [ ! -f "$C/custom-done" ]; then
@@ -80,11 +87,11 @@ if [ -f "$C/custom.sh" ] && [ ! -f "$C/custom-done" ]; then
     sleep 0.3
     i=$((i + 1))
   done
-fi
-if [ -f "$C/custom-done" ]; then
-  custom_rc=$(cat "$C/custom-done" 2>/dev/null || echo 0)
-  if [ "$custom_rc" != 0 ]; then
-    printf '  [rex-msb] warning: custom.sh exited with code %s (see /tmp/rex-msb-custom.log)\n' "$custom_rc"
+  if [ -f "$C/custom-done" ]; then
+    custom_rc=$(cat "$C/custom-done" 2>/dev/null || echo 0)
+    if [ "$custom_rc" != 0 ]; then
+      printf '  [rex-msb] warning: custom.sh exited with code %s (see /tmp/rex-msb-custom.log)\n' "$custom_rc"
+    fi
   fi
 fi
 

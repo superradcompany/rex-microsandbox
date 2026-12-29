@@ -182,7 +182,16 @@ function M.setup(opts)
     end
     local backend = (extra and extra.backend) or (cfg.backend ~= "ask" and cfg.backend or nil)
     add("--backend", backend)
-    add("--profile", (extra and extra.profile) or cfg.profile)
+    -- Only inherit cfg.profile when backend was not explicitly overridden to a different backend without a profile.
+    local prof = extra and extra.profile
+    if prof == nil and not (extra and extra.backend ~= nil and extra.backend ~= "") then
+      prof = cfg.profile
+    end
+    if prof ~= nil and prof ~= "" then
+      add("--profile", prof)
+    elseif extra and extra.backend ~= nil and extra.backend ~= "" then
+      f[#f + 1] = "--no-profile"
+    end
     add("--mode", (extra and extra.mode) or cfg.mode)
     add("--image", (extra and extra.image) or cfg.image)
     add("--cpus", (extra and extra.cpus) or cfg.cpus)
@@ -762,6 +771,16 @@ function M.setup(opts)
       local flag = when == "restart" and "--restart" or "--next-start"
       return run({ "modify", name, "--port-rm", trim(mapping), flag }, 28)
     elseif what == "resize" then
+      local function parse_mib(val)
+        local n, unit = tostring(val or ""):match("^%s*(%d+)%s*([A-Za-z]*)%s*$")
+        n = tonumber(n)
+        if not n then return nil end
+        unit = unit:lower()
+        if unit == "" or unit == "m" or unit == "mb" or unit == "mib" then return n end
+        if unit == "g" or unit == "gb" or unit == "gib" then return n * 1024 end
+        if unit == "k" or unit == "kb" or unit == "kib" then return math.floor(n / 1024) end
+        return nil
+      end
       local cpus = rex.ui.input{ title = "vCPUs (leave blank to keep current)", placeholder = "e.g. 4" }
       if cpus == nil then return end
       local mem = rex.ui.input{ title = "Memory (leave blank to keep current)", placeholder = "e.g. 4G" }
@@ -781,17 +800,26 @@ function M.setup(opts)
       if not is_ceiling then
         error(err_msg, 0)
       end
-      -- Only raise ceilings that actually need raising, preserving existing maxima.
+      -- Only raise ceilings strictly above verified current maxima (never lower or guess when inspect fails).
       local info = inspect_safe(name)
-      local r = info.config and info.config.spec and info.config.spec.resources or {}
-      local cur_max_cpus = tonumber(r.max_cpus) or 0
+      local r = info.config and info.config.spec and info.config.spec.resources
+      local cur_max_cpus = r and tonumber(r.max_cpus) or nil
+      local cur_max_mem = r and tonumber(r.max_memory_mib) or nil
       local retry = ask_apply_mode("Exceeds live headroom — restart to resize?")
       if not retry then return end
-      if cpus ~= "" and (tonumber(cpus) or 0) > cur_max_cpus then
+      local req_cpus = tonumber(cpus)
+      if cpus ~= "" and req_cpus and cur_max_cpus and req_cpus > cur_max_cpus then
+        args[#args + 1] = "--max-cpus"
+        args[#args + 1] = cpus
+      elseif cpus ~= "" and not cur_max_cpus and (lower:find("cpu") or lower:find("max_cpus")) then
         args[#args + 1] = "--max-cpus"
         args[#args + 1] = cpus
       end
-      if mem ~= "" and (lower:find("memory") or lower:find("max_memory")) then
+      local req_mem = parse_mib(mem)
+      if mem ~= "" and req_mem and cur_max_mem and req_mem > cur_max_mem then
+        args[#args + 1] = "--max-memory"
+        args[#args + 1] = mem
+      elseif mem ~= "" and not cur_max_mem and (lower:find("memory") or lower:find("max_memory")) then
         args[#args + 1] = "--max-memory"
         args[#args + 1] = mem
       end

@@ -95,6 +95,10 @@ case "$cmd" in
   rm)
     name=""
     for a in "$@"; do case "$a" in -*) ;; *) name=$a ;; esac; done
+    if [ -f "$DB/fail_rm_profile" ]; then
+      echo "profile 'prod' not found" >&2
+      exit 1
+    fi
     if [ -f "$DB/fail_rm" ]; then
       echo "API error: 503 service unavailable" >&2
       exit 1
@@ -175,11 +179,16 @@ case "${1:-}" in
       hosts.list) echo '{"hosts":[{"id":"host:h1","label":"mixbox","endpoints":["ssh://mixbox.msb"]}]}' ;;
       session.list) echo '{"sessions":[{"session_id":"session:s1","label":"▪ mixbox"},{"session_id":"session:unrelated","label":"mixbox"}]}' ;;
       session.list_blocks)
-        if printf '%s' "$payload" | grep -q 'session:s1'; then
-          echo '{"blocks":[{"block_id":"b:owned","label":"mixbox","host":null},{"block_id":"b:user","label":"vim","host":null}]}'
+        if [ -f "$MOCKDB/rex_malformed" ]; then
+          echo "not-json"
+        elif printf '%s' "$payload" | grep -q 'session:s1'; then
+          echo '{"blocks":[{"block_id":"b:owned","label":"mixbox","host":null},{"block_id":"b:samelabel","label":"mixbox","host":null},{"block_id":"b:user","label":"vim","host":null}]}'
         else
           echo '{"blocks":[{"block_id":"b:other","label":"zsh","host":null}]}'
         fi
+        ;;
+      session.new_window)
+        echo '{"window_id":"w:2","block_ids":["b:reopened"]}'
         ;;
       block.close | hosts.remove) echo '{}' ;;
     esac
@@ -230,20 +239,34 @@ fi
 [ -f "$STATE/sessions/serve.json" ] || fail "delete removed local metadata when msb rm failed"
 rm -f "$MOCKDB/fail_rm"
 
+# Missing profile error must NOT be treated as sandbox absence!
+: >"$MOCKDB/fail_rm_profile"
+if run_cli delete serve --yes >/dev/null 2>&1; then
+  fail "delete treated missing profile error as sandbox absence"
+fi
+[ -f "$STATE/sessions/serve.json" ] || fail "delete removed local metadata on missing profile error"
+rm -f "$MOCKDB/fail_rm_profile"
+
 : >"$MOCKDB/fail_inspect"
 [ "$(run_cli state serve)" = "unknown" ] || fail "transient inspect failure should report unknown, not gone"
 if wake_err=$(run_cli wake serve 2>&1); then
   fail "wake should fail when state is unknown"
 fi
 printf '%s' "$wake_err" | grep -qi 'delete' && fail "wake on unknown error should not recommend delete: $wake_err"
+printf '%s' "$wake_err" | grep -q 'connection refused' || fail "wake lost LAST_ERR details: $wake_err"
 rm -f "$MOCKDB/fail_inspect"
 
-run_cli delete serve --yes >/dev/null
-[ ! -f "$STATE/sessions/serve.json" ] || fail "session file left after delete"
+# --force-local removes local metadata without invoking msb rm
+rm_before=$(grep -c '^rm ' "$MOCKDB/msb.log" 2>/dev/null || true)
+run_cli delete serve --yes --force-local >/dev/null
+rm_after=$(grep -c '^rm ' "$MOCKDB/msb.log" 2>/dev/null || true)
+[ "$rm_before" = "$rm_after" ] || fail "--force-local invoked msb rm"
+[ ! -f "$STATE/sessions/serve.json" ] || fail "session file left after --force-local delete"
+rm -f "$MOCKDB/serve.json"
 echo "ok (local-lifecycle-and-failure-paths)"
 
-# 4. Safe Rex cleanup: mixed session closes only owned block and NEVER kills the session or unrelated sessions
-jq -n '{name:"mixbox",backend:"local",profile:"",mode:"direct",image:"ubuntu",slug:"",user:"root",rex_session_id:"session:s1",rex_host_id:"host:h1",created:"2026-12-29T00:00:00Z"}' \
+# 4. Safe Rex cleanup: closes ONLY exact owned block_id (not same-label user block), never kills mixed/malformed sessions
+jq -n '{name:"mixbox",backend:"local",profile:"",mode:"direct",image:"ubuntu",slug:"",user:"root",rex_session_id:"session:s1",rex_host_id:"host:h1",rex_block_ids:["b:owned"],created:"2026-12-29T00:00:00Z"}' \
   >"$STATE/sessions/mixbox.json"
 jq -n '{name:"mixbox",status:"Running",image:"ubuntu"}' >"$MOCKDB/mixbox.json"
 PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
@@ -251,10 +274,24 @@ PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEB
 grep -q 'KILLED:' "$MOCKDB/rex.log" && fail "rex_forget_session killed a mixed/unrelated Rex session"
 grep -q 'block.close {"session_id":"session:s1","block_id":"b:owned"}' "$MOCKDB/rex.log" ||
   fail "rex_forget_session did not close owned block"
+grep -q 'b:samelabel' "$MOCKDB/rex.log" && fail "rex_forget_session closed unrelated block matching label"
 echo "ok (safe-rex-cleanup)"
 
-# 5. Profile-only cloud auth (config.json api_key_ref) + rex-host slug resolution + cloud project attach
-cat >"$MSBHOME/config.json" <<'EOF'
+# 4b. Direct-session reopening opens a new window when persisted sandbox block is gone despite unrelated blocks
+jq -n '{name:"reopenbox",backend:"local",profile:"",mode:"direct",image:"ubuntu",slug:"",user:"root",rex_session_id:"session:s1",rex_host_id:"",rex_block_ids:["b:closed"],created:"2026-12-29T00:00:00Z"}' \
+  >"$STATE/sessions/reopenbox.json"
+jq -n '{name:"reopenbox",status:"Running",image:"ubuntu"}' >"$MOCKDB/reopenbox.json"
+: >"$MOCKDB/rex.log"
+PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX="$FAKEBIN/rex-mock" bash "$here/bin/rex-msb" wake reopenbox --json >/dev/null
+grep -q 'session.new_window' "$MOCKDB/rex.log" || fail "wake did not reopen closed sandbox block in existing session"
+run_cli delete reopenbox --yes --force-local >/dev/null
+rm -f "$MOCKDB/reopenbox.json"
+echo "ok (direct-session-reopen)"
+
+# 5. Profile-only cloud auth (MSB_CONFIG_PATH honored) + explicit --backend local ignores saved cloud PROFILE
+ALT_CFG="$tmp/custom-msb-config.json"
+cat >"$ALT_CFG" <<'EOF'
 {
   "profiles": {
     "prod": {
@@ -265,18 +302,25 @@ cat >"$MSBHOME/config.json" <<'EOF'
   }
 }
 EOF
-run_cli backends --json | jq -e '.cloud_ready == true and (.profiles | length) == 1' >/dev/null ||
-  fail "backends did not detect cloud profile"
-out=$(TEST_CLOUD_TOKEN=msb_test_123 run_cli new cloudhost --profile prod --mode rex-host --image python --json)
+MSB_CONFIG_PATH="$ALT_CFG" run_cli backends --json | jq -e '.cloud_ready == true and (.profiles | length) == 1' >/dev/null ||
+  fail "backends did not honor MSB_CONFIG_PATH"
+out=$(MSB_CONFIG_PATH="$ALT_CFG" TEST_CLOUD_TOKEN=msb_test_123 run_cli new cloudhost --profile prod --mode rex-host --image python --json)
 printf '%s' "$out" | jq -e '.backend == "cloud" and .slug == "slug-cloudhost"' >/dev/null ||
   fail "profile-only cloud rex-host failed: $out"
 grep -q 'User slug-cloudhost' "$STATE/ssh.d/cloudhost.conf" || fail "cloud slug missing from ssh config"
 run_cli delete cloudhost --yes >/dev/null
 
+# Explicit --backend local MUST NOT inherit saved cloud PROFILE
+out=$(REX_MSB_PROFILE=prod MSB_CONFIG_PATH="$ALT_CFG" run_cli new localoverride --backend local --image alpine --json)
+printf '%s' "$out" | jq -e '.backend == "local"' >/dev/null || fail "explicit --backend local was overridden by PROFILE: $out"
+grep -q -- 'create alpine --name localoverride.*| dest=local env_backend= env_profile=' "$MOCKDB/msb.log" ||
+  fail "explicit --backend local inherited PROFILE"
+run_cli delete localoverride --yes >/dev/null
+
 # Cloud direct mode runs pending project.sh launcher too
-out=$(TEST_CLOUD_TOKEN=msb_test_123 run_cli new cloudproj --profile prod --image python --json)
+out=$(MSB_CONFIG_PATH="$ALT_CFG" TEST_CLOUD_TOKEN=msb_test_123 run_cli new cloudproj --profile prod --image python --json)
 : >"$MOCKDB/has_project"
-attach_out=$(run_cli attach cloudproj)
+attach_out=$(MSB_CONFIG_PATH="$ALT_CFG" run_cli attach cloudproj)
 rm -f "$MOCKDB/has_project"
 printf '%s' "$attach_out" | grep -q 'PROJECT-RUN-OK:' || fail "cloud direct attach skipped project.sh: $attach_out"
 run_cli delete cloudproj --yes >/dev/null
