@@ -70,7 +70,7 @@ Quick options live right in `~/.config/rex/init.lua`:
 
 ```lua
 require("rex_microsandbox").setup{
-  backend = "local",      -- "local", "cloud", or "ask"
+  backend = nil,          -- nil auto-prompts Local vs Cloud when cloud is configured; or "local" / "cloud" / "ask"
   image = nil,            -- nil prompts with presets; set e.g. "ubuntu" to skip picker
   cpus = 2,
   memory = "2G",
@@ -83,6 +83,7 @@ require("rex_microsandbox").setup{
     new = "cmd+shift+m",
     sessions = "cmd+shift+b",
     quick = false,
+    modify = false,
   },
 }
 ```
@@ -138,14 +139,14 @@ Supported keys: `BACKEND`, `PROFILE` (`MSB_PROFILE`), `MODE` (`direct` or `rex-h
 
 ## Microsandbox Cloud
 
-1. Set `MSB_API_KEY` (or configure a cloud profile in `~/.microsandbox/config.json` and pass `profile = "..."`).
-2. Set `backend = "cloud"` (or `backend = "ask"`) in `setup{}`.
-3. Add `~/.config/rex-microsandbox/id_ed25519.pub` (created on first cloud run) to your Microsandbox Cloud SSH keys.
+1. Set `MSB_API_KEY` in your environment, or add a cloud profile in `~/.microsandbox/config.json` (`api_key_ref: "env:MSB_API_KEY"`). Never paste raw API keys into `init.lua` or Rex text prompts.
+2. **New Session** automatically offers **Local microVM** vs your **Microsandbox Cloud** profile(s) once cloud is configured (or pin `backend = "cloud"` / `"local"` / `"ask"` in `setup{}`).
+3. For `rex-host` mode on Cloud, add `~/.config/rex-microsandbox/id_ed25519.pub` to your Microsandbox Cloud SSH keys.
 
 ## Modes
 
-- **`direct` (default):** Zero guest installs. Works on any OCI image and on both Rex 1.0 and 1.1 immediately (`msb ssh <name>` locally, `<slug>@msb.run` in the cloud).
-- **`rex-host`:** Installs static `rex` inside the microVM (SHA-256 verified, no `systemd` needed) and registers `ssh://<name>.msb` with a sleep-guarded `ProxyCommand`. Keeps in-VM sessions alive when your laptop sleeps and supports Rex 1.1 host-backed tabs.
+- **`direct` (default):** Zero guest installs. Works on any OCI image and on both Rex 1.0 and 1.1 immediately via native `msb ssh --name <name>` (both local and cloud). For `--repo`/`--agent` project bootstrapping, the image needs `jq` and `git`.
+- **`rex-host`:** Installs the precompiled `rex` binary (glibc, or musl on Alpine) inside the microVM (SHA-256 verified, no `systemd` needed) and registers `ssh://<name>.msb` with a sleep-guarded `ProxyCommand`. Keeps in-VM sessions alive when your laptop sleeps and supports Rex 1.1 host-backed tabs.
 
 ## Secrets
 

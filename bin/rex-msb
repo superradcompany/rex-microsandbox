@@ -26,10 +26,11 @@
 #   rex-msb open <name>        open (and wake if stopped) a sandbox in Rex
 #   rex-msb wake <name>        start a stopped sandbox and refresh its SSH config
 #   rex-msb sleep <name>       stop a running sandbox (disk and state are preserved)
-#   rex-msb delete <name>      stop and permanently remove a sandbox [--yes]
+#   rex-msb delete <name>      stop and permanently remove a sandbox [--yes] [--force-local]
 #   rex-msb attach <name>      attach an interactive terminal to the sandbox
 #   rex-msb connect <name>     (SSH ProxyCommand) connect without waking sleeping sandboxes
-#   rex-msb state <name>       print live state: awake, asleep, busy, or gone
+#   rex-msb state <name>       print live state: awake, asleep, busy, gone, or unknown
+#   rex-msb backends           report detected local/cloud backend availability [--json]
 #   rex-msb browse [dir]       list directory entries as JSON for Rex path picking [--files]
 #   rex-msb pick-path          open native macOS Finder dialog for a folder or file [--kind folder|file]
 #   rex-msb projects           list configured REPOS and default AGENT
@@ -37,7 +38,7 @@
 #   rex-msb asleep <name>      (Rex 1.1+) interactive Enter-to-wake placeholder tab
 #   rex-msb doctor             verify msb, rex, ssh, and cloud/local setup
 #
-# Add --json to new, list, open, wake, and projects for JSON output.
+# Add --json to new, list, inspect, modify, open, wake, backends, and projects for JSON output.
 # Settings resolve in order: CLI flags > REX_MSB_* env vars > ~/.config/rex-microsandbox/config.
 
 set -u
@@ -60,7 +61,7 @@ mkdir -p "$STATE/sessions" "$STATE/ssh.d" "$STATE/known_hosts.d"
 if [ -f "$STATE/config" ]; then
   while IFS='=' read -r k v; do
     case "$k" in
-      BACKEND | PROFILE | MODE | IMAGE | SANDBOXFILE | CPUS | MEMORY | IDLE_MINUTES | SECRETS | NET_RULES | NO_NET | CUSTOM | MSB | MSB_HOME | MSB_LIBKRUNFW_PATH | REX | SSH_HOST | GUEST_USER | API_URL | TABS | ICON | REPOS | AGENT)
+      BACKEND | PROFILE | MODE | IMAGE | SANDBOXFILE | CPUS | MEMORY | IDLE_MINUTES | SECRETS | NET_RULES | NO_NET | CUSTOM | MSB | MSB_HOME | MSB_LIBKRUNFW_PATH | REX | SSH_HOST | GUEST_USER | API_URL | TABS | ICON | REPOS | AGENT | CLOUD_DIRECT_SSH)
         [ "$k" = ICON ] && [ -n "${REX_MSB_ICON+set}" ] && continue
         eval "cur=\${REX_MSB_$k:-}"
         # shellcheck disable=SC2154
@@ -85,9 +86,9 @@ SSH_HOST=${REX_MSB_SSH_HOST:-msb.run}
 GUEST_USER=${REX_MSB_GUEST_USER:-root}
 API_URL=${REX_MSB_API_URL:-${MSB_API_URL:-https://api.microsandbox.dev}}
 TABS=${REX_MSB_TABS:-auto}
+CLOUD_DIRECT_SSH=${REX_MSB_CLOUD_DIRECT_SSH:-msb}
 
 # Auto-detect whether Rex.app ships a native Microsandbox glyph (cached by Assets.car mtime).
-# Once Rex ships block-glyph-microsandbox / block-glyph-msb, drop the fallback `▪` prefix automatically.
 rex_has_native_icon() {
   local assets="/Applications/Rex.app/Contents/Resources/SuperBlockIcons_SuperBlockIcons.bundle/Contents/Resources/Assets.car"
   [ -f "$assets" ] && command -v assetutil >/dev/null 2>&1 || return 1
@@ -118,18 +119,16 @@ fi
 
 case $ICON in *[[:cntrl:]]*) echo "rex-msb: ICON contains a control character" >&2; exit 2 ;; esac
 rex_label() { printf '%s' "${ICON:+$ICON }$1"; }
-JQ_PLAIN="def plain: $(printf '%s' "$ICON" | jq -Rs . 2>/dev/null || echo '""') as \$i
-  | if \$i != \"\" and startswith(\$i + \" \") then .[(\$i | length) + 1:] | sub(\"^ +\"; \"\")
-    else sub(\"^[^ -~]+ +\"; \"\") end;"
 
 JSON=""
+LAST_ERR=""
 say() { echo "rex-msb: $*" >&2; }
 die() { say "$*"; exit 1; }
 now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000' 2>/dev/null || echo "$(date +%s)000"; }
 need() { for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "missing required command: $c"; done; }
 valid_name() { printf '%s' "$1" | grep -Eq '^[a-z0-9][a-z0-9-]{0,30}$'; }
 # Matches ENV@HOST[,HOST...] and msb 0.8+ ENV[:OPTIONS]@HOST[,HOST...]; rejects inline ENV=VALUE@HOST.
-valid_secret() { printf '%s' "$1" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*(:[^=@[:space:]]+)?@[A-Za-z0-9.*,-]+$'; }
+valid_secret() { printf '%s' "$1" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*(:[^@[:space:]]+)?@[A-Za-z0-9.*,-]+$'; }
 session_file() { echo "$STATE/sessions/$1.json"; }
 field() { jq -r --arg k "$2" '.[$k] // empty' "$(session_file "$1")" 2>/dev/null; }
 have_session() { [ -f "$(session_file "$1")" ] || die "no Microsandbox session named $1. Run: rex-msb list"; }
@@ -137,36 +136,89 @@ use_rex() { [ "$REX" != none ] && command -v "$REX" >/dev/null 2>&1; }
 
 # ------------------------------------------------------------------------------------------------ msb helpers
 
-# Run msb with the right backend/profile env for a given backend+profile pair.
+msb_home_dir() {
+  printf '%s' "${REX_MSB_MSB_HOME:-${MSB_HOME:-$HOME/.microsandbox}}"
+}
+
+MSB_DEST_FLAGS=""
+msb_supports_dest_flags() {
+  if [ -z "$MSB_DEST_FLAGS" ]; then
+    if "$MSB" --help 2>/dev/null | grep -q -- '--remote'; then
+      MSB_DEST_FLAGS=yes
+    else
+      MSB_DEST_FLAGS=no
+    fi
+  fi
+  [ "$MSB_DEST_FLAGS" = yes ]
+}
+
+# Build clean env + destination flags so shell MSB_BACKEND/MSB_PROFILE never conflict
+# with a session's stored backend/profile.
 run_msb() { # backend profile [msb args...]
   local b=$1 p=$2
   shift 2
-  local extra=()
-  [ -n "${REX_MSB_MSB_HOME:-}" ] && extra+=("MSB_HOME=$REX_MSB_MSB_HOME")
-  [ -n "${REX_MSB_MSB_LIBKRUNFW_PATH:-}" ] && extra+=("MSB_LIBKRUNFW_PATH=$REX_MSB_MSB_LIBKRUNFW_PATH")
+  local env_args=(-u MSB_BACKEND -u MSB_PROFILE)
+  [ -n "${REX_MSB_MSB_HOME:-}" ] && env_args+=("MSB_HOME=$REX_MSB_MSB_HOME")
+  [ -n "${REX_MSB_MSB_LIBKRUNFW_PATH:-}" ] && env_args+=("MSB_LIBKRUNFW_PATH=$REX_MSB_MSB_LIBKRUNFW_PATH")
   if [ -n "$p" ]; then
-    env "${extra[@]+"${extra[@]}"}" MSB_PROFILE="$p" "$MSB" "$@"
-  elif [ "$b" = cloud ]; then
-    env "${extra[@]+"${extra[@]}"}" MSB_BACKEND=cloud "$MSB" "$@"
+    env "${env_args[@]}" MSB_PROFILE="$p" "$MSB" "$@"
+  elif msb_supports_dest_flags; then
+    if [ "$b" = cloud ]; then
+      env "${env_args[@]}" "$MSB" --remote "$@"
+    else
+      env "${env_args[@]}" "$MSB" --local "$@"
+    fi
   else
-    env "${extra[@]+"${extra[@]}"}" MSB_BACKEND=local "$MSB" "$@"
+    if [ "$b" = cloud ]; then
+      env "${env_args[@]}" MSB_BACKEND=cloud "$MSB" "$@"
+    else
+      env "${env_args[@]}" MSB_BACKEND=local "$MSB" "$@"
+    fi
   fi
 }
 
-# Replace the current shell with msb (used for attach and SSH ProxyCommand).
 exec_msb() { # backend profile [msb args...]
   local b=$1 p=$2
   shift 2
-  local extra=()
-  [ -n "${REX_MSB_MSB_HOME:-}" ] && extra+=("MSB_HOME=$REX_MSB_MSB_HOME")
-  [ -n "${REX_MSB_MSB_LIBKRUNFW_PATH:-}" ] && extra+=("MSB_LIBKRUNFW_PATH=$REX_MSB_MSB_LIBKRUNFW_PATH")
+  local env_args=(-u MSB_BACKEND -u MSB_PROFILE)
+  [ -n "${REX_MSB_MSB_HOME:-}" ] && env_args+=("MSB_HOME=$REX_MSB_MSB_HOME")
+  [ -n "${REX_MSB_MSB_LIBKRUNFW_PATH:-}" ] && env_args+=("MSB_LIBKRUNFW_PATH=$REX_MSB_MSB_LIBKRUNFW_PATH")
   if [ -n "$p" ]; then
-    exec env "${extra[@]+"${extra[@]}"}" MSB_PROFILE="$p" "$MSB" "$@"
-  elif [ "$b" = cloud ]; then
-    exec env "${extra[@]+"${extra[@]}"}" MSB_BACKEND=cloud "$MSB" "$@"
+    exec env "${env_args[@]}" MSB_PROFILE="$p" "$MSB" "$@"
+  elif msb_supports_dest_flags; then
+    if [ "$b" = cloud ]; then
+      exec env "${env_args[@]}" "$MSB" --remote "$@"
+    else
+      exec env "${env_args[@]}" "$MSB" --local "$@"
+    fi
   else
-    exec env "${extra[@]+"${extra[@]}"}" MSB_BACKEND=local "$MSB" "$@"
+    if [ "$b" = cloud ]; then
+      exec env "${env_args[@]}" MSB_BACKEND=cloud "$MSB" "$@"
+    else
+      exec env "${env_args[@]}" MSB_BACKEND=local "$MSB" "$@"
+    fi
   fi
+}
+
+# Resolve effective backend ("local" or "cloud") when a profile is selected (msb 0.8+).
+resolve_profile_backend() { # profile fallback_backend
+  local p=$1 fb=$2 out kind cfg
+  [ -n "$p" ] || { printf '%s' "$fb"; return 0; }
+  out=$(run_msb "$fb" "$p" context --format json 2>/dev/null || true)
+  kind=$(printf '%s' "$out" | jq -r '.kind // empty' 2>/dev/null)
+  case "$kind" in
+    local) printf 'local'; return 0 ;;
+    cloud | remote) printf 'cloud'; return 0 ;;
+  esac
+  cfg="$(msb_home_dir)/config.json"
+  if [ -f "$cfg" ]; then
+    kind=$(jq -r --arg p "$p" '.profiles[$p].backend // empty' "$cfg" 2>/dev/null)
+    case "$kind" in
+      local) printf 'local'; return 0 ;;
+      cloud | remote) printf 'cloud'; return 0 ;;
+    esac
+  fi
+  printf '%s' "$fb"
 }
 
 msb_status_norm() {
@@ -179,26 +231,77 @@ msb_status_norm() {
   esac
 }
 
+is_not_found_error() {
+  printf '%s' "$1" | grep -Eiq 'not found|does not exist|no such sandbox|sandbox_not_found|status 404|HTTP 404'
+}
+
+# Inspect live sandbox state, distinguishing true "gone" (not found) from transient errors ("unknown").
 msb_state() { # name backend profile
-  local out st
-  out=$(run_msb "$2" "$3" inspect "$1" --format json 2>/dev/null) || { echo gone; return 0; }
-  st=$(printf '%s' "$out" | jq -r '.status // empty' 2>/dev/null)
-  msb_status_norm "$st"
+  local name=$1 backend=$2 profile=$3 out errfile err st
+  LAST_ERR=""
+  errfile=$(mktemp "${TMPDIR:-/tmp}/rex-msb-state.XXXXXX")
+  if out=$(run_msb "$backend" "$profile" inspect "$name" --format json 2>"$errfile"); then
+    rm -f "$errfile"
+    st=$(printf '%s' "$out" | jq -r '.status // empty' 2>/dev/null)
+    if [ -n "$st" ]; then
+      msb_status_norm "$st"
+    else
+      LAST_ERR="unexpected inspect output for $name"
+      echo unknown
+    fi
+    return 0
+  fi
+  err=$(tail -3 "$errfile" 2>/dev/null | tr '\n' ' ')
+  rm -f "$errfile"
+  if is_not_found_error "$err"; then
+    echo gone
+  else
+    LAST_ERR=${err:-"could not inspect $name"}
+    echo unknown
+  fi
+}
+
+# Resolve cloud API (url, bearer token) from env or ~/.microsandbox/config.json profile.
+resolve_cloud_api_auth() { # profile -> prints "<url>\t<key>"
+  local prof=$1 cfg url="" ref="" key=""
+  cfg="$(msb_home_dir)/config.json"
+  if [ -f "$cfg" ]; then
+    local target="$prof"
+    [ -n "$target" ] || target=$(jq -r '.active_profile // empty' "$cfg" 2>/dev/null)
+    if [ -n "$target" ]; then
+      url=$(jq -r --arg p "$target" '.profiles[$p].url // empty' "$cfg" 2>/dev/null)
+      ref=$(jq -r --arg p "$target" '.profiles[$p].api_key_ref // empty' "$cfg" 2>/dev/null)
+      case "$ref" in
+        env:*)
+          local varname=${ref#env:}
+          eval "key=\${$varname:-}"
+          ;;
+        inline:*)
+          key=${ref#inline:}
+          ;;
+      esac
+    fi
+  fi
+  [ -n "$url" ] || url=$API_URL
+  [ -n "$key" ] || key=${MSB_API_KEY:-}
+  [ -n "$key" ] || return 1
+  printf '%s\t%s\n' "${url%/}" "$key"
 }
 
 msb_cloud_slug() { # name profile
-  local name=$1 prof=$2 out slug key url
-  # 1. Prefer slug from msb inspect --format json once exposed by CLI.
+  local name=$1 prof=$2 out slug auth url key
+  # 1. Prefer slug from msb inspect --format json when exposed by CLI.
   out=$(run_msb cloud "$prof" inspect "$name" --format json 2>/dev/null) || true
   slug=$(printf '%s' "$out" | jq -r '.slug // .cloud.slug // empty' 2>/dev/null)
   if [ -n "$slug" ]; then
     printf '%s' "$slug"
     return 0
   fi
-  # 2. Fallback: query the cloud control plane directly when MSB_API_KEY is available.
-  key=${MSB_API_KEY:-}
-  url=${API_URL%/}
-  if [ -n "$key" ] && command -v curl >/dev/null 2>&1; then
+  # 2. Fallback: query cloud API using profile credentials or MSB_API_KEY.
+  auth=$(resolve_cloud_api_auth "$prof" 2>/dev/null) || return 1
+  url=${auth%%	*}
+  key=${auth#*	}
+  if [ -n "$key" ] && [ -n "$url" ] && command -v curl >/dev/null 2>&1; then
     out=$(curl -fsSL --max-time 10 -H "Authorization: Bearer $key" "$url/v1/sandboxes/by-name/$name" 2>/dev/null) || return 1
     slug=$(printf '%s' "$out" | jq -r '.slug // empty' 2>/dev/null)
     [ -n "$slug" ] && { printf '%s' "$slug"; return 0; }
@@ -248,21 +351,27 @@ EOF
   fi
 }
 
-write_session() { # name backend profile mode image slug user
+write_session() { # name backend profile mode image slug user [rex_session_id] [rex_host_id]
+  local name=$1 backend=$2 profile=$3 mode=$4 image=$5 slug=$6 user=$7
+  local rsid=${8:-$(field "$name" rex_session_id)}
+  local rhid=${9:-$(field "$name" rex_host_id)}
   local created now
-  created=$(field "$1" created)
+  created=$(field "$name" created)
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   jq -n \
-    --arg name "$1" \
-    --arg backend "$2" \
-    --arg profile "$3" \
-    --arg mode "$4" \
-    --arg image "$5" \
-    --arg slug "$6" \
-    --arg user "$7" \
+    --arg name "$name" \
+    --arg backend "$backend" \
+    --arg profile "$profile" \
+    --arg mode "$mode" \
+    --arg image "$image" \
+    --arg slug "$slug" \
+    --arg user "$user" \
+    --arg rsid "$rsid" \
+    --arg rhid "$rhid" \
     --arg created "${created:-$now}" \
-    '{name: $name, backend: $backend, profile: $profile, mode: $mode, image: $image, slug: $slug, user: $user, created: $created}' \
-    >"$(session_file "$1").tmp" && mv "$(session_file "$1").tmp" "$(session_file "$1")"
+    '{name: $name, backend: $backend, profile: $profile, mode: $mode, image: $image, slug: $slug, user: $user,
+      rex_session_id: $rsid, rex_host_id: $rhid, created: $created}' \
+    >"$(session_file "$name").tmp" && mv "$(session_file "$name").tmp" "$(session_file "$name")"
 }
 
 # ------------------------------------------------------------------------------------------------ Rex helpers
@@ -279,36 +388,31 @@ host_tabs_probe() {
 
 rex_host_id() { # name address
   local id
-  id=$("$REX" api call hosts.list 2>/dev/null | jq -r --arg l "$1" '[.hosts[]? | select(.label == $l) | .id][0] // empty')
+  id=$("$REX" api call hosts.list 2>/dev/null | jq -r --arg l "$1" --arg e "$2" \
+    '[.hosts[]? | select(.label == $l and ((.endpoints // []) | index($e) != null)) | .id][0] // empty')
   [ -n "$id" ] || id=$("$REX" api call hosts.put "$(jq -cn --arg l "$1" --arg e "$2" '{host: {label: $l, endpoints: [$e], icon: "microsandbox"}}')" 2>/dev/null |
     jq -r '.host.id // empty')
   echo "$id"
 }
 
-rex_find_session() { # name
-  "$REX" api call session.list 2>/dev/null |
-    jq -r --arg l "$1" "$JQ_PLAIN"' [.sessions[]? | select((.label | plain) == $l) | .session_id][0] // empty'
-}
-
-rex_sessions_by_host() { # name hostid
-  local s
-  for s in $("$REX" api call session.list 2>/dev/null | jq -r --arg l "$1" "$JQ_PLAIN"' .sessions // [] | sort_by((.label | plain) != $l) | .[].session_id'); do
-    "$REX" api call session.list_blocks "$(jq -cn --arg s "$s" '{session_id: $s}')" 2>/dev/null |
-      jq -r --arg s "$s" --arg h "$2" '"\($s) \([.blocks[]? | select(.host == $h)] | length) \(.blocks | length)"'
-  done
+rex_session_exists() { # session_id
+  [ -n "$1" ] || return 1
+  "$REX" api call session.list 2>/dev/null | jq -e --arg s "$1" 'any(.sessions[]?; .session_id == $s)' >/dev/null 2>&1
 }
 
 # Direct-mode session: lives on the local Rex server and works on both Rex 1.0 and 1.1.
 rex_open_direct_session() { # name
   local name=$1 sid r cmd
-  sid=$(rex_find_session "$name")
-  if [ -n "$sid" ]; then
+  sid=$(field "$name" rex_session_id)
+  if [ -n "$sid" ] && rex_session_exists "$sid"; then
     local blocks
     blocks=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$sid" '{session_id: $s}')" 2>/dev/null | jq '.blocks | length' 2>/dev/null)
     if [ "${blocks:-0}" -gt 0 ]; then
       echo "$sid"
       return 0
     fi
+  else
+    sid=""
   fi
   cmd=$(jq -cn --arg self "$SELF" --arg n "$name" --arg home "$STATE" \
     '["/usr/bin/env", ("REX_MSB_HOME=" + $home), $self, "attach", $n]')
@@ -330,18 +434,15 @@ rex_open_direct_session() { # name
 }
 
 rex_open_host_tab() { # name hostid
-  local name=$1 hid=$2 sid="" r t0 layout
-  local s on _
-  while read -r s on _; do
-    [ "${on:-0}" -gt 0 ] && { echo "$s"; return 0; }
-  done <<EOF
-$(rex_sessions_by_host "$name" "$hid")
-EOF
-  sid=$(rex_find_session "$name")
-  if [ -n "$sid" ]; then
-    local count
-    count=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$sid" '{session_id: $s}')" 2>/dev/null | jq '.blocks | length' 2>/dev/null)
-    [ "${count:-0}" = 0 ] || sid=""
+  local name=$1 hid=$2 sid r t0 layout
+  sid=$(field "$name" rex_session_id)
+  if [ -n "$sid" ] && rex_session_exists "$sid"; then
+    local on_host
+    on_host=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$sid" '{session_id: $s}')" 2>/dev/null |
+      jq --arg h "$hid" '[.blocks[]? | select(.host == $h)] | length' 2>/dev/null)
+    [ "${on_host:-0}" -gt 0 ] && { echo "$sid"; return 0; }
+  else
+    sid=""
   fi
   layout=$(jq -cn --arg h "$hid" --arg c "${PROJECT:+$PROJECT_RUN}" \
     '(if $c != "" then {shell: "none", command: ["/bin/sh", "-lc", $c]} else {} end) as $o
@@ -365,20 +466,44 @@ EOF
   done
 }
 
+# Safely clean up only Rex blocks/sessions/hosts owned by this sandbox.
+# Never kills a session that contains unrelated blocks or an unverified label match.
 rex_forget_session() { # name
-  local name=$1 hid sid s on _
-  hid=$("$REX" api call hosts.list 2>/dev/null | jq -r --arg l "$name" '[.hosts[]? | select(.label == $l) | .id][0] // empty')
-  if [ -n "$hid" ]; then
-    while read -r s on _; do
-      [ "${on:-0}" -gt 0 ] && "$REX" kill "$s" >/dev/null 2>&1
-    done <<EOF
-$(rex_sessions_by_host "$name" "$hid")
-EOF
-    "$REX" api call hosts.remove "$(jq -cn --arg i "$hid" '{id: $i}')" >/dev/null 2>&1
-    "$REX" hosts remove "$name" >/dev/null 2>&1
+  local name=$1 hid sid blocks_json total owned bid
+  hid=$(field "$name" rex_host_id)
+  sid=$(field "$name" rex_session_id)
+
+  # Close owned remote blocks in any session if we registered a host, without killing mixed sessions.
+  if [ -z "$hid" ]; then
+    hid=$("$REX" api call hosts.list 2>/dev/null | jq -r --arg e "ssh://$name.msb" \
+      '[.hosts[]? | select((.endpoints // []) | index($e) != null) | .id][0] // empty')
   fi
-  sid=$(rex_find_session "$name")
-  [ -n "$sid" ] && "$REX" kill "$sid" >/dev/null 2>&1
+  if [ -n "$hid" ]; then
+    local s
+    for s in $("$REX" api call session.list 2>/dev/null | jq -r '.sessions[]?.session_id'); do
+      blocks_json=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$s" '{session_id: $s}')" 2>/dev/null) || continue
+      for bid in $(printf '%s' "$blocks_json" | jq -r --arg h "$hid" '.blocks[]? | select(.host == $h) | .block_id'); do
+        "$REX" api call block.close "$(jq -cn --arg s "$s" --arg b "$bid" '{session_id: $s, block_id: $b}')" >/dev/null 2>&1 || true
+      done
+    done
+    "$REX" api call hosts.remove "$(jq -cn --arg i "$hid" '{id: $i}')" >/dev/null 2>&1 || true
+  fi
+
+  # Only touch the persisted session_id we created; kill it solely when no unrelated blocks remain.
+  if [ -n "$sid" ] && rex_session_exists "$sid"; then
+    blocks_json=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$sid" '{session_id: $s}')" 2>/dev/null) || return 0
+    total=$(printf '%s' "$blocks_json" | jq '.blocks | length' 2>/dev/null || echo 0)
+    owned=$(printf '%s' "$blocks_json" | jq --arg n "$name" --arg h "${hid:-}" \
+      '[.blocks[]? | select((.label == $n) or (.label == ("Asleep " + $n)) or (.label == ("Waking " + $n)) or ($h != "" and .host == $h))] | length' 2>/dev/null || echo 0)
+    if [ "${total:-0}" -eq "${owned:-0}" ]; then
+      "$REX" kill "$sid" >/dev/null 2>&1 || true
+    else
+      for bid in $(printf '%s' "$blocks_json" | jq -r --arg n "$name" --arg h "${hid:-}" \
+        '.blocks[]? | select((.label == $n) or (.label == ("Asleep " + $n)) or (.label == ("Waking " + $n)) or ($h != "" and .host == $h)) | .block_id'); do
+        "$REX" api call block.close "$(jq -cn --arg s "$sid" --arg b "$bid" '{session_id: $s, block_id: $b}')" >/dev/null 2>&1 || true
+      done
+    fi
+  fi
   return 0
 }
 
@@ -434,9 +559,28 @@ cmd_projects() {
   fi
 }
 
+# Report whether Microsandbox Cloud is configured (env key or saved cloud profiles) without reading secrets.
+cmd_backends() {
+  [ "${1:-}" = --json ] && JSON=1
+  local cfg cloud_ready=false profiles='[]'
+  [ -n "${MSB_API_KEY:-}" ] && cloud_ready=true
+  cfg="$(msb_home_dir)/config.json"
+  if [ -f "$cfg" ]; then
+    profiles=$(jq -c '[(.profiles // {}) | to_entries[] | {name: .key, backend: (.value.backend // "local"), url: (.value.url // "")}]' "$cfg" 2>/dev/null || echo '[]')
+    if printf '%s' "$profiles" | jq -e 'any(.[]; .backend == "cloud" or .backend == "remote")' >/dev/null 2>&1; then
+      cloud_ready=true
+    fi
+  fi
+  if [ -n "$JSON" ]; then
+    jq -cn --argjson c "$cloud_ready" --argjson p "$profiles" '{local: true, cloud_ready: $c, profiles: $p}'
+  else
+    echo "local: ready"
+    echo "cloud_ready: $cloud_ready"
+  fi
+}
+
 # ------------------------------------------------------------------------------------------------ guest bootstrap
 
-# Upload guest scripts into ~/.config/rex-microsandbox inside the sandbox via msb exec.
 upload_guest_bundle() { # name backend profile mode
   local name=$1 backend=$2 profile=$3 mode=$4 tmp pack
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/rex-msb-pack.XXXXXX")
@@ -485,8 +629,11 @@ cleanup_new() {
   [ -n "$N_OK" ] && return 0
   if [ -n "$N_CREATED" ] && [ -n "$N_NAME" ]; then
     say "cleaning up half-created sandbox $N_NAME"
-    run_msb "$N_BACKEND" "$N_PROFILE" rm --force "$N_NAME" >/dev/null 2>&1 || true
-    rm -f "$(session_file "$N_NAME")" "$STATE/ssh.d/$N_NAME.conf" "$STATE/known_hosts.d/$N_NAME"
+    if run_msb "$N_BACKEND" "$N_PROFILE" rm --force "$N_NAME" >/dev/null 2>&1; then
+      rm -f "$(session_file "$N_NAME")" "$STATE/ssh.d/$N_NAME.conf" "$STATE/known_hosts.d/$N_NAME"
+    else
+      say "warning: automatic cleanup of $N_NAME failed; remove manually with: msb rm --force $N_NAME"
+    fi
   fi
 }
 
@@ -543,6 +690,10 @@ cmd_new() {
     shift
   done
 
+  if [ -n "$profile" ]; then
+    backend=$(resolve_profile_backend "$profile" "$backend")
+  fi
+
   case "$backend" in
     local | cloud) ;;
     *) die "backend must be local or cloud (got: $backend)" ;;
@@ -558,7 +709,6 @@ cmd_new() {
   [ -z "$custom" ] || [ -f "$custom" ] || die "custom setup file not found: $custom"
   [ -z "$custom" ] || [ "$(wc -c <"$custom")" -le 65536 ] || die "custom setup file exceeds 64 KB: $custom"
 
-  # Expand leading ~/ on Sandboxfile paths and validate each exists.
   local expanded_files=() f
   for f in "${files[@]+"${files[@]}"}"; do
     case "$f" in
@@ -569,17 +719,16 @@ cmd_new() {
   done
   files=("${expanded_files[@]+"${expanded_files[@]}"}")
 
-  # When no Sandboxfile is supplied, fall back to the configured default image.
   if [ "${#files[@]}" -eq 0 ] && [ -z "$image_explicit" ]; then
     image="$IMAGE"
   fi
 
   need jq "$MSB"
-  if [ "$backend" = cloud ] || [ "$mode" = rex-host ]; then
+  if [ "$mode" = rex-host ] || { [ "$backend" = cloud ] && [ "$CLOUD_DIRECT_SSH" = openssh ]; }; then
     need ssh ssh-keygen
   fi
   for s in "${secrets[@]+"${secrets[@]}"}"; do
-    valid_secret "$s" || die "invalid --secret '$s' (expected ENV@HOST[,HOST...]; never inline raw values)"
+    valid_secret "$s" || die "invalid --secret '$s' (expected ENV[:OPTIONS]@HOST[,HOST...]; never inline raw values)"
   done
   project_json "$name" "$repo" "$agent" "$task"
   CUSTOM=$custom
@@ -631,13 +780,12 @@ cmd_new() {
   N_CREATED=1
 
   local slug=""
-  if [ "$backend" = cloud ]; then
+  if [ "$backend" = cloud ] && { [ "$mode" = rex-host ] || [ "$CLOUD_DIRECT_SSH" = openssh ]; }; then
     slug=$(msb_cloud_slug "$name" "$profile" 2>/dev/null || true)
     if [ -z "$slug" ]; then
-      say "note: cloud SSH slug not returned by msb inspect or MSB_API_KEY; using $name"
-      slug=$name
+      die "could not resolve Microsandbox Cloud SSH slug for $name (set MSB_API_KEY or configure api_key_ref in your cloud profile, or use direct mode with native msb ssh)"
     fi
-  elif [ "$mode" = rex-host ]; then
+  elif [ "$backend" = local ] && [ "$mode" = rex-host ]; then
     ensure_local_key_authorized
   fi
 
@@ -645,8 +793,8 @@ cmd_new() {
     upload_guest_bundle "$name" "$backend" "$profile" "$mode" || die "guest bootstrap failed inside $name"
   fi
 
-  if [ "$backend" = cloud ] || [ "$mode" = rex-host ]; then
-    write_ssh_entry "$name" "$backend" "$slug" "$GUEST_USER"
+  if [ "$mode" = rex-host ] || { [ "$backend" = cloud ] && [ "$CLOUD_DIRECT_SSH" = openssh ]; }; then
+    write_ssh_entry "$name" "$backend" "$slug" "$GUEST_USER" || die "failed to write SSH config for $name"
   fi
   local display_image="$image"
   if [ -z "$display_image" ] && [ "${#files[@]}" -gt 0 ]; then
@@ -654,22 +802,20 @@ cmd_new() {
       jq -r '.config.spec.image.Oci.reference // .config.spec.image.reference // .image // empty' 2>/dev/null || true)
     [ -n "$display_image" ] || display_image="sandboxfile:$(basename "${files[0]}")"
   fi
-  write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER"
+  write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER" "" "" ||
+    die "failed to persist session metadata for $name"
 
-  local rsid="" host=""
-  if [ "$backend" = cloud ] || [ "$mode" = rex-host ]; then
+  local rsid="" rhid="" host=""
+  if [ "$mode" = rex-host ] || { [ "$backend" = cloud ] && [ "$CLOUD_DIRECT_SSH" = openssh ]; }; then
     host="$name.msb"
   fi
   if [ -z "$no_rex_session" ] && use_rex; then
     if [ "$mode" = rex-host ]; then
-      # Plain ssh://<name>.msb (no socket path) so Rex automatically uses dial-stdio
-      # over SSH exec on both local `msb ssh serve --stdio` and cloud `msb.run`.
       "$REX" hosts add "$name" "ssh://$host" >/dev/null 2>&1 ||
         say "could not add host to Rex. Add manually: rex hosts add $name ssh://$host"
-      if [ "$(host_tabs_probe)" = yes ]; then
-        local hid
-        hid=$(rex_host_id "$name" "ssh://$host")
-        [ -n "$hid" ] && rsid=$(rex_open_host_tab "$name" "$hid" || true)
+      rhid=$(rex_host_id "$name" "ssh://$host" 2>/dev/null || true)
+      if [ "$(host_tabs_probe)" = yes ] && [ -n "$rhid" ]; then
+        rsid=$(rex_open_host_tab "$name" "$rhid" || true)
         "$SELF" tabs --start >/dev/null 2>&1 || true
       fi
     else
@@ -677,6 +823,10 @@ cmd_new() {
       if [ "$(host_tabs_probe)" = yes ]; then
         "$SELF" tabs --start >/dev/null 2>&1 || true
       fi
+    fi
+    if [ -n "$rsid" ] || [ -n "$rhid" ]; then
+      write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER" "$rsid" "$rhid" ||
+        die "failed to persist Rex session IDs for $name"
     fi
   fi
 
@@ -707,9 +857,12 @@ cmd_new() {
 cmd_list() {
   [ "${1:-}" = --json ] && JSON=1
   need jq "$MSB"
-  local local_list cloud_list f name backend profile mode image st
-  local_list=$(run_msb local "" list --format json 2>/dev/null || echo '[]')
-  cloud_list=""
+  local local_ok=0 local_list="" cloud_checked=0 cloud_ok=0 cloud_list=""
+  local f name backend profile mode image st
+
+  if local_list=$(run_msb local "" list --format json 2>/dev/null); then
+    local_ok=1
+  fi
 
   for f in "$STATE"/sessions/*.json; do
     [ -f "$f" ] || continue
@@ -719,14 +872,25 @@ cmd_list() {
     mode=$(jq -r '.mode // "direct"' "$f")
     image=$(jq -r '.image // ""' "$f")
     if [ "$backend" = local ] && [ -z "$profile" ]; then
-      st=$(printf '%s' "$local_list" | jq -r --arg n "$name" '[.[]? | select(.name == $n) | .status][0] // empty' 2>/dev/null)
-      st=$(msb_status_norm "$st")
-    elif [ "$backend" = cloud ] && [ -z "$profile" ]; then
-      if [ -z "$cloud_list" ]; then
-        cloud_list=$(run_msb cloud "" list --format json 2>/dev/null || echo '[]')
+      if [ "$local_ok" = 1 ]; then
+        st=$(printf '%s' "$local_list" | jq -r --arg n "$name" '[.[]? | select(.name == $n) | .status][0] // empty' 2>/dev/null)
+        st=$(msb_status_norm "$st")
+      else
+        st=unknown
       fi
-      st=$(printf '%s' "$cloud_list" | jq -r --arg n "$name" '[.[]? | select(.name == $n) | .status][0] // empty' 2>/dev/null)
-      st=$(msb_status_norm "$st")
+    elif [ "$backend" = cloud ] && [ -z "$profile" ]; then
+      if [ "$cloud_checked" = 0 ]; then
+        cloud_checked=1
+        if cloud_list=$(run_msb cloud "" list --format json 2>/dev/null); then
+          cloud_ok=1
+        fi
+      fi
+      if [ "$cloud_ok" = 1 ]; then
+        st=$(printf '%s' "$cloud_list" | jq -r --arg n "$name" '[.[]? | select(.name == $n) | .status][0] // empty' 2>/dev/null)
+        st=$(msb_status_norm "$st")
+      else
+        st=unknown
+      fi
     else
       st=$(msb_state "$name" "$backend" "$profile")
     fi
@@ -741,7 +905,7 @@ cmd_list() {
 }
 
 cmd_wake() {
-  local name="" into_tab="" backend profile mode image slug user was st t0 rsid=""
+  local name="" into_tab="" backend profile mode image slug user was st t0 rsid="" rhid=""
   for a in "$@"; do
     case "$a" in
       --json) JSON=1 ;;
@@ -758,33 +922,35 @@ cmd_wake() {
   image=$(field "$name" image)
   slug=$(field "$name" slug)
   user=$(field "$name" user)
+  rhid=$(field "$name" rex_host_id)
 
   was=$(msb_state "$name" "$backend" "$profile")
   [ "$was" != gone ] || die "sandbox $name no longer exists. Remove it with: rex-msb delete $name --yes"
+  [ "$was" != unknown ] || die "could not check $name: ${LAST_ERR:-backend unreachable}"
   if [ "$was" != awake ]; then
     run_msb "$backend" "$profile" start --quiet "$name" >/dev/null 2>&1 ||
       run_msb "$backend" "$profile" start "$name" >/dev/null || die "could not start $name"
   fi
   st=$(msb_state "$name" "$backend" "$profile")
-  [ "$st" = awake ] || die "$name is in state $st after start"
+  [ "$st" = awake ] || die "$name is in state $st after start${LAST_ERR:+ ($LAST_ERR)}"
 
-  if [ "$backend" = cloud ]; then
+  if [ "$backend" = cloud ] && { [ "$mode" = rex-host ] || [ "$CLOUD_DIRECT_SSH" = openssh ]; }; then
     local fresh_slug
     fresh_slug=$(msb_cloud_slug "$name" "$profile" 2>/dev/null || true)
     [ -n "$fresh_slug" ] && slug=$fresh_slug
-    write_ssh_entry "$name" "$backend" "${slug:-$name}" "${user:-$GUEST_USER}"
-    write_session "$name" "$backend" "$profile" "$mode" "$image" "${slug:-$name}" "${user:-$GUEST_USER}"
-  elif [ "$mode" = rex-host ]; then
+    [ -n "$slug" ] || die "could not resolve Microsandbox Cloud SSH slug for $name"
+    write_ssh_entry "$name" "$backend" "$slug" "${user:-$GUEST_USER}" || die "failed to write SSH config for $name"
+    write_session "$name" "$backend" "$profile" "$mode" "$image" "$slug" "${user:-$GUEST_USER}" || die "failed to save session metadata"
+  elif [ "$backend" = local ] && [ "$mode" = rex-host ]; then
     ensure_local_key_authorized
-    write_ssh_entry "$name" "$backend" "" "${user:-$GUEST_USER}"
+    write_ssh_entry "$name" "$backend" "" "${user:-$GUEST_USER}" || die "failed to write SSH config for $name"
   fi
   rm -f "$STATE/sessions/$name.refused"
 
   if [ "$mode" = rex-host ]; then
-    # Ensure in-guest rex server is running after restart (no systemd needed).
     run_msb "$backend" "$profile" exec --no-tty "$name" -- sh -lc \
       'export PATH="$HOME/.local/bin:$PATH"; command -v rex >/dev/null 2>&1 && rex server start >/dev/null 2>&1 || true' \
-      >/dev/null 2>&1 || true
+      </dev/null >/dev/null 2>&1 || true
   fi
 
   if use_rex; then
@@ -792,9 +958,8 @@ cmd_wake() {
       rex_tab_here "$name" "$mode" || die "$name is awake, but could not open its tab here"
     elif [ "$mode" = rex-host ]; then
       if [ "$(host_tabs_probe)" = yes ]; then
-        local hid
-        hid=$(rex_host_id "$name" "ssh://$name.msb")
-        [ -n "$hid" ] && rsid=$(rex_open_host_tab "$name" "$hid" || true)
+        rhid=$(rex_host_id "$name" "ssh://$name.msb")
+        [ -n "$rhid" ] && rsid=$(rex_open_host_tab "$name" "$rhid" || true)
         "$SELF" tabs --start >/dev/null 2>&1 || true
       fi
     else
@@ -802,6 +967,9 @@ cmd_wake() {
       if [ "$(host_tabs_probe)" = yes ]; then
         "$SELF" tabs --start >/dev/null 2>&1 || true
       fi
+    fi
+    if [ -n "$rsid" ] || [ -n "$rhid" ]; then
+      write_session "$name" "$backend" "$profile" "$mode" "$image" "$slug" "${user:-$GUEST_USER}" "$rsid" "$rhid" || true
     fi
   fi
 
@@ -858,24 +1026,31 @@ cmd_attach() {
 
   st=$(msb_state "$name" "$backend" "$profile")
   [ "$st" != gone ] || die "sandbox $name no longer exists. Remove it with: rex-msb delete $name --yes"
+  [ "$st" != unknown ] || die "could not reach $name: ${LAST_ERR:-backend error}"
   if [ "$st" != awake ]; then
     printf 'Waking Microsandbox %s (%s)…\n' "$name" "$backend" >&2
     run_msb "$backend" "$profile" start --quiet "$name" >/dev/null 2>&1 ||
       run_msb "$backend" "$profile" start "$name" || die "failed to start $name"
   fi
 
-  if [ "$backend" = cloud ]; then
+  # Share pending project launcher across BOTH local and cloud backends.
+  if run_msb "$backend" "$profile" exec --no-tty "$name" -- sh -lc 'test -f "$HOME/.config/rex-microsandbox/project.json"' </dev/null >/dev/null 2>&1; then
+    if [ "$backend" = cloud ] && [ "$CLOUD_DIRECT_SSH" = openssh ] && [ -f "$STATE/ssh.d/$name.conf" ]; then
+      exec ssh -t -F "$STATE/ssh.d/$name.conf" "$name.msb" 'exec sh "$HOME/.config/rex-microsandbox/project.sh"'
+    fi
+    exec_msb "$backend" "$profile" exec --tty "$name" -- sh -lc 'exec sh "$HOME/.config/rex-microsandbox/project.sh"'
+  fi
+
+  if [ "$backend" = cloud ] && [ "$CLOUD_DIRECT_SSH" = openssh ]; then
     if [ -f "$STATE/ssh.d/$name.conf" ]; then
       exec ssh -F "$STATE/ssh.d/$name.conf" "$name.msb"
     fi
-    exec ssh -i "$STATE/id_ed25519" "${slug:-$name}@$SSH_HOST"
+    [ -n "$slug" ] || die "cloud SSH slug missing for $name"
+    exec ssh -i "$STATE/id_ed25519" "$slug@$SSH_HOST"
   fi
 
-  # Local: run pending project launcher once if present, else native msb ssh interactive shell.
-  if run_msb "$backend" "$profile" exec --no-tty "$name" -- sh -lc 'test -f "$HOME/.config/rex-microsandbox/project.json"' >/dev/null 2>&1; then
-    exec_msb "$backend" "$profile" exec --tty "$name" -- sh -lc 'exec sh "$HOME/.config/rex-microsandbox/project.sh"'
-  fi
-  exec_msb "$backend" "$profile" ssh "$name"
+  # Use --name so sandbox names like "serve", "connect", or "authorize" never collide with subcommands.
+  exec_msb "$backend" "$profile" ssh --name "$name"
 }
 
 # SSH ProxyCommand transport. Never wakes a sleeping sandbox (Rex retries lost connections).
@@ -904,6 +1079,7 @@ cmd_connect() {
       ;;
     asleep) why="$name is asleep. Wake it first: rex-msb wake $name" ;;
     gone) why="sandbox $name no longer exists" ;;
+    unknown) why="cannot reach $name (${LAST_ERR:-backend error})" ;;
     *) why="$name is busy ($st)" ;;
   esac
   if [ -n "${why:-}" ]; then
@@ -986,12 +1162,13 @@ cmd_modify() {
   run_msb "$backend" "$profile" modify "$name" "${mod_args[@]}"
 }
 
-# List a host directory as JSON for Rex's fuzzy picker path browser.
+# List a host directory as JSON in a single streamed jq pass (safe for large directories).
 cmd_browse() {
-  local dir="$HOME" include_files="" parent can_finder=false
+  local dir="$HOME" include_files="" parent can_finder=false limit=200
   while [ $# -gt 0 ]; do
     case "$1" in
       --files) include_files=1 ;;
+      --limit) limit=$2; shift ;;
       *) dir=$1 ;;
     esac
     shift
@@ -1008,23 +1185,28 @@ cmd_browse() {
     can_finder=true
   fi
 
-  local entries
-  entries=$(
-    {
-      for p in "$dir"/*; do
-        [ -e "$p" ] || continue
-        local base
-        base=$(basename "$p")
-        if [ -d "$p" ]; then
-          jq -cn --arg n "$base" --arg p "$p" '{name: $n, path: $p, kind: "dir"}'
-        elif [ -n "$include_files" ] && [ -f "$p" ]; then
-          jq -cn --arg n "$base" --arg p "$p" '{name: $n, path: $p, kind: "file"}'
-        fi
-      done
-    } | jq -sc 'sort_by((if .kind == "dir" then 0 else 1 end), (.name | ascii_downcase))'
-  )
-  jq -cn --arg d "$dir" --arg p "$parent" --argjson f "$can_finder" --argjson e "${entries:-[]}" \
-    '{dir: $d, parent: $p, finder: $f, entries: $e}'
+  local p base
+  {
+    for p in "$dir"/*; do
+      [ -e "$p" ] || continue
+      base=$(basename "$p")
+      if [ -d "$p" ]; then
+        printf 'dir\t%s\t%s\0' "$base" "$p"
+      elif [ -n "$include_files" ] && [ -f "$p" ]; then
+        printf 'file\t%s\t%s\0' "$base" "$p"
+      fi
+    done
+    printf 'END'
+  } | jq -Rs \
+    --arg d "$dir" \
+    --arg p "$parent" \
+    --argjson f "$can_finder" \
+    --argjson lim "$limit" '
+    (split("\u0000")[:-1]
+      | map(split("\t") | select(length >= 3) | {kind: .[0], name: .[1], path: (.[2:] | join("\t"))})
+      | sort_by((if .kind == "dir" then 0 else 1 end), (.name | ascii_downcase))) as $all
+    | {dir: $d, parent: $p, finder: $f, total: ($all | length), truncated: (($all | length) > $lim), entries: ($all[:$lim])}
+  '
 }
 
 # Open native macOS Finder picker for a folder or file; prints POSIX path on stdout.
@@ -1066,9 +1248,9 @@ end run
 APPLESCRIPT
     ) || out=""
   fi
-  # Strip trailing slash except for root "/".
-  out=${out%/}
   [ -z "$out" ] && return 0
+  # Strip trailing slash except for root "/".
+  [ "$out" = "/" ] || out=${out%/}
   printf '%s\n' "$out"
 }
 
@@ -1087,14 +1269,15 @@ cmd_sleep() {
 }
 
 cmd_delete() {
-  local name="" yes="" backend profile answer
+  local name="" yes="" force_local="" backend profile answer errfile err st
   for a in "$@"; do
     case "$a" in
       --yes | -y) yes=1 ;;
+      --force-local) force_local=1 ;;
       *) name=$a ;;
     esac
   done
-  [ -n "$name" ] || die "usage: rex-msb delete <name> [--yes]"
+  [ -n "$name" ] || die "usage: rex-msb delete <name> [--yes] [--force-local]"
   have_session "$name"
   if [ -z "$yes" ]; then
     [ -t 0 ] || die "pass --yes to delete $name non-interactively"
@@ -1104,8 +1287,21 @@ cmd_delete() {
   fi
   backend=$(field "$name" backend)
   profile=$(field "$name" profile)
-  run_msb "$backend" "$profile" rm --force "$name" >/dev/null 2>&1 ||
-    say "note: msb rm reported an error for $name (it may already be removed)"
+
+  errfile=$(mktemp "${TMPDIR:-/tmp}/rex-msb-rm.XXXXXX")
+  if ! run_msb "$backend" "$profile" rm --force "$name" >/dev/null 2>"$errfile"; then
+    err=$(tail -3 "$errfile" 2>/dev/null | tr '\n' ' ')
+    rm -f "$errfile"
+    if [ -z "$force_local" ] && ! is_not_found_error "$err"; then
+      st=$(msb_state "$name" "$backend" "$profile")
+      if [ "$st" != gone ]; then
+        die "could not delete $name (metadata kept so the sandbox is not orphaned): ${err:-msb rm failed}. Pass --force-local to remove local metadata only"
+      fi
+    fi
+  else
+    rm -f "$errfile"
+  fi
+
   use_rex && rex_forget_session "$name"
   rm -f "$(session_file "$name")" "$STATE/sessions/$name.refused" "$STATE/ssh.d/$name.conf" "$STATE/known_hosts.d/$name"
   echo "$name deleted"
@@ -1206,13 +1402,13 @@ cmd_doctor() {
   if grep -qs "rex-microsandbox/ssh.d" "$HOME/.ssh/config" 2>/dev/null; then
     line ok "ssh config includes $STATE/ssh.d/*.conf"
   else
-    line note "ssh config does not include $STATE/ssh.d/*.conf (needed for cloud / rex-host mode)"
+    line note "ssh config does not include $STATE/ssh.d/*.conf (needed for rex-host mode)"
   fi
 
-  if [ -n "${MSB_API_KEY:-}" ]; then
-    line ok "MSB_API_KEY set (cloud backend ready)"
+  if [ "$(cmd_backends --json | jq -r '.cloud_ready')" = true ]; then
+    line ok "Microsandbox Cloud configured (MSB_API_KEY or cloud profile)"
   else
-    line info "MSB_API_KEY not set (local backend works without it; set MSB_API_KEY or MSB_PROFILE for cloud)"
+    line info "Microsandbox Cloud not configured (local works without it; set MSB_API_KEY or a cloud profile in ~/.microsandbox/config.json)"
   fi
 
   [ -n "$CUSTOM" ] && line ok "custom setup: $CUSTOM"
@@ -1241,6 +1437,7 @@ case "$cmd" in
   list | ls) cmd_list "$@" ;;
   inspect) cmd_inspect "$@" ;;
   modify) cmd_modify "$@" ;;
+  backends) cmd_backends "$@" ;;
   browse) cmd_browse "$@" ;;
   pick-path) cmd_pick_path "$@" ;;
   open | wake)
@@ -1261,6 +1458,6 @@ case "$cmd" in
   projects) cmd_projects "$@" ;;
   asleep) cmd_asleep "$@" ;;
   doctor) cmd_doctor "$@" ;;
-  help | -h | --help) sed -n '2,37p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  help | -h | --help) sed -n '2,43p' "$SELF" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command: $cmd. Run: rex-msb help" ;;
 esac

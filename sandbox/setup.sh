@@ -1,7 +1,7 @@
 #!/bin/sh
 # Guest bootstrap for rex-microsandbox `rex-host` mode.
-# Runs inside the microVM (no systemd or sshd required): installs the static `rex` binary
-# into ~/.local/bin, starts a detached Rex server, and optionally runs custom.sh.
+# Runs inside the microVM (no systemd or sshd required): installs the precompiled `rex` binary
+# (glibc or musl for Alpine) into ~/.local/bin, starts a detached Rex server, and runs custom.sh.
 set -eu
 
 C="$HOME/.config/rex-microsandbox"
@@ -15,11 +15,17 @@ case "$(uname -m)" in
   *) echo "unsupported guest architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
-# Optional user setup runs in the background so session startup stays fast.
+# Detect musl libc (Alpine, etc.) so we fetch the matching musl Rex binary instead of glibc.
+LIBC=""
+if [ -f /etc/alpine-release ] || (command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl); then
+  LIBC="-musl"
+fi
+
+# Optional user setup runs in the background; capture non-zero exit codes even under set -e.
 if [ -f "$C/custom.sh" ]; then
   (
-    sh "$C/custom.sh" >/tmp/rex-msb-custom.log 2>&1
-    rc=$?
+    rc=0
+    sh "$C/custom.sh" >/tmp/rex-msb-custom.log 2>&1 || rc=$?
     printf '%s\n' "$rc" >"$C/custom-done"
   ) &
 fi
@@ -28,7 +34,7 @@ fi
 if [ ! -x "$B/rex" ]; then
   command -v curl >/dev/null 2>&1 || { echo "curl is required inside the sandbox for rex-host mode" >&2; exit 1; }
   meta=$(curl -fsSL https://blob.superlogical.com/api/releases/rex/stable)
-  target="rex-linux-$ARCH.tar.gz"
+  target="rex-linux-${ARCH}${LIBC}.tar.gz"
   if command -v jq >/dev/null 2>&1; then
     url=$(printf '%s' "$meta" | jq -r --arg f "$target" '.artifacts[] | select(.filename == $f) | .downloadUrl')
     sha=$(printf '%s' "$meta" | jq -r --arg f "$target" '.artifacts[] | select(.filename == $f) | .sha256')

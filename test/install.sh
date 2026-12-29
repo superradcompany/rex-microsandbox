@@ -99,7 +99,7 @@ start rex-config
 roundtrip "REX_CONFIG=$home/custom/my.lua" "$home/custom/my.lua" 1
 [ ! -e "$home/.config/rex" ] || fail "wrote to ~/.config/rex despite REX_CONFIG"
 
-# Piped curl | sh install from a tarball, then uninstall via ~/.local/share/rex-microsandbox/install.sh.
+# Piped curl | sh install from a tarball, reinstall from installed copy, then uninstall.
 start tarball-pipe
 tarball="$tmp/repo.tar.gz"
 (cd "$here/.." && COPYFILE_DISABLE=1 tar -czf "$tarball" "$(basename "$here")")
@@ -108,6 +108,11 @@ env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin REX_MSB_TARBALL="file://$
   fail "piped tarball install failed: $(tail -3 "$tmp/$case/install.out")"
 [ -x "$home/.local/bin/rex-msb" ] || fail "rex-msb missing after tarball install"
 [ -f "$home/.local/share/rex-microsandbox/install.sh" ] || fail "install.sh not copied to share dir"
+# Re-running the installed install.sh without --uninstall must stage safely and not destroy its source.
+env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin REX_MSB_TARBALL="file://$tarball" \
+  sh "$home/.local/share/rex-microsandbox/install.sh" >"$tmp/$case/reinstall.out" 2>&1 ||
+  fail "self-reinstall from share dir failed: $(tail -3 "$tmp/$case/reinstall.out")"
+[ -x "$home/.local/bin/rex-msb" ] || fail "rex-msb missing after self-reinstall"
 env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
   sh "$home/.local/share/rex-microsandbox/install.sh" --uninstall >/dev/null 2>&1 ||
   fail "uninstall from share dir failed"

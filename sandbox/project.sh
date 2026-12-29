@@ -5,7 +5,7 @@
 set -u
 
 C="$HOME/.config/rex-microsandbox"
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
 
 open_shell() {
   if command -v bash >/dev/null 2>&1; then
@@ -14,20 +14,30 @@ open_shell() {
   exec sh -l
 }
 
-# Only run once per sandbox (atomic move guards against multiple tabs racing).
-mv "$C/project.json" "$C/project.started.json" 2>/dev/null || open_shell
+[ -f "$C/project.json" ] || open_shell
 
+# Check prerequisites BEFORE consuming project.json so a missing tool can be installed and retried.
 if ! command -v jq >/dev/null 2>&1; then
-  printf '\n  jq is not installed in this image; skipping project bootstrap.\n\n'
+  printf '\n  [rex-msb] jq is required in this image for --repo/--agent project setup.\n'
+  printf '  Install jq (e.g. apt-get install -y jq or apk add jq) and re-run: sh %s/project.sh\n\n' "$C"
   open_shell
 fi
 
-get() { jq -r --arg k "$1" '.[$k] // empty | tostring' "$C/project.started.json"; }
-repo=$(get repo)
-branch=$(get branch)
-agent=$(get agent)
-task=$(get task)
-trusted=$(get trusted)
+get_from() { jq -r --arg k "$2" '.[$k] // empty | tostring' "$1"; }
+repo=$(get_from "$C/project.json" repo)
+if [ -n "$repo" ] && ! command -v git >/dev/null 2>&1; then
+  printf '\n  [rex-msb] git is required in this image to clone %s.\n' "$repo"
+  printf '  Install git and re-run: sh %s/project.sh\n\n' "$C"
+  open_shell
+fi
+
+# Atomic consume so concurrent tabs never run project setup twice.
+mv "$C/project.json" "$C/project.started.json" 2>/dev/null || open_shell
+
+branch=$(get_from "$C/project.started.json" branch)
+agent=$(get_from "$C/project.started.json" agent)
+task=$(get_from "$C/project.started.json" task)
+trusted=$(get_from "$C/project.started.json" trusted)
 
 fail_to_shell() {
   printf '\n  [rex-msb] %s\n' "$1"
@@ -37,7 +47,6 @@ fail_to_shell() {
 }
 
 if [ -n "$repo" ]; then
-  command -v git >/dev/null 2>&1 || fail_to_shell "git is not installed in this image"
   dir="$HOME/${repo#*/}"
   if [ -d "$dir/.git" ]; then
     printf '  Updating %s…\n' "$repo"
@@ -71,6 +80,12 @@ if [ -f "$C/custom.sh" ] && [ ! -f "$C/custom-done" ]; then
     sleep 0.3
     i=$((i + 1))
   done
+fi
+if [ -f "$C/custom-done" ]; then
+  custom_rc=$(cat "$C/custom-done" 2>/dev/null || echo 0)
+  if [ "$custom_rc" != 0 ]; then
+    printf '  [rex-msb] warning: custom.sh exited with code %s (see /tmp/rex-msb-custom.log)\n' "$custom_rc"
+  fi
 fi
 
 command -v "$agent" >/dev/null 2>&1 || fail_to_shell "$agent is not installed in this sandbox image"

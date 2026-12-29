@@ -312,17 +312,56 @@ function M.setup(opts)
   end
 
   local function pick_backend()
-    if cfg.backend and cfg.backend ~= "ask" then return cfg.backend end
-    if cfg.backend ~= "ask" then return nil end
+    if cfg.backend == "local" or cfg.backend == "cloud" then
+      return cfg.backend, nil
+    end
+    local info = {}
+    local ok, res = pcall(run, { "backends", "--json" }, 8)
+    if ok and type(res) == "table" then info = res end
+
+    -- If backend is unset (nil), only prompt when Cloud is actually configured.
+    if cfg.backend ~= "ask" and not info.cloud_ready then
+      return "local", nil
+    end
+
+    local items = {
+      { id = "local", title = "Local microVM", subtitle = "Sub-second boot via local msb runtime", icon = "terminal" },
+    }
+    local cloud_profiles = {}
+    for _, p in ipairs(info.profiles or {}) do
+      if p.backend == "cloud" or p.backend == "remote" then
+        cloud_profiles[#cloud_profiles + 1] = p
+      end
+    end
+    if #cloud_profiles > 0 then
+      for _, p in ipairs(cloud_profiles) do
+        items[#items + 1] = {
+          id = "profile:" .. p.name,
+          title = "Cloud (" .. p.name .. ")",
+          subtitle = (p.url and p.url ~= "") and p.url or "Microsandbox Cloud profile",
+          icon = "server",
+        }
+      end
+    end
+    if #cloud_profiles == 0 or cfg.backend == "ask" then
+      items[#items + 1] = {
+        id = "cloud",
+        title = "Microsandbox Cloud",
+        subtitle = info.cloud_ready and "Managed microVM via msb.run" or "Requires MSB_API_KEY or a cloud profile in ~/.microsandbox/config.json",
+        icon = "server",
+      }
+    end
+
     local choice = rex.ui.pick{
       title = "Microsandbox backend",
       placeholder = "Run locally or on Microsandbox Cloud",
-      items = {
-        { id = "local", title = "Local microVM", subtitle = "Sub-second boot via local msb runtime", icon = "terminal" },
-        { id = "cloud", title = "Microsandbox Cloud", subtitle = "Managed microVM via msb.run", icon = "server" },
-      },
+      items = items,
     }
-    return choice
+    if not choice then return nil, nil end
+    if choice:sub(1, 8) == "profile:" then
+      return "cloud", choice:sub(9)
+    end
+    return choice, nil
   end
 
   -- Interactive folder/file picker built on rex.ui.pick, plus native Finder dialog on macOS.
@@ -373,6 +412,14 @@ function M.setup(opts)
           title = e.kind == "dir" and (e.name .. "/") or e.name,
           subtitle = e.kind == "dir" and "Open folder" or e.path,
           icon = e.kind == "dir" and "folder" or "document",
+        }
+      end
+      if res.truncated then
+        items[#items + 1] = {
+          id = "__type__",
+          title = ("Showing first %d of %d items — Type path or use Finder…"):format(#(res.entries or {}), res.total or 0),
+          subtitle = "Directory is large; type the exact path or choose in Finder",
+          icon = "document",
         }
       end
       local choice = rex.ui.pick{
@@ -461,8 +508,10 @@ function M.setup(opts)
 
     if type(cfg.presets) == "table" and #cfg.presets > 0 then
       local items = {}
+      local by_picker_id = {}
       for i, p in ipairs(cfg.presets) do
-        local pid = p.id or p.name or tostring(i)
+        local pid = p.id or p.name or ("preset_" .. tostring(i))
+        by_picker_id[pid] = p
         local sub = p.subtitle
         if not sub then
           local parts = {}
@@ -473,7 +522,7 @@ function M.setup(opts)
         end
         items[#items + 1] = {
           id = pid,
-          title = p.title or pid,
+          title = p.title or p.id or p.name or ("Preset " .. tostring(i)),
           subtitle = sub,
           icon = p.sandboxfile and "document" or (p.backend == "cloud" and "server" or "package"),
         }
@@ -482,14 +531,16 @@ function M.setup(opts)
       local choice = rex.ui.pick{ title = "Microsandbox preset", placeholder = "Choose preset", items = items }
       if not choice then return end
       if choice ~= "__custom__" then
-        local preset = find_preset(choice)
+        local preset = by_picker_id[choice] or find_preset(choice)
         if preset then req = merge_preset(req, preset) end
       end
     end
 
-    if not req.backend and cfg.backend == "ask" then
-      req.backend = pick_backend()
-      if not req.backend then return end
+    if not req.backend and not req.profile then
+      local b, p = pick_backend()
+      if not b then return end
+      req.backend = b
+      if p then req.profile = p end
     end
 
     local projects = run({ "projects", "--json" }, 10)
@@ -704,7 +755,7 @@ function M.setup(opts)
       local flag = when == "restart" and "--restart" or "--next-start"
       return run({ "modify", name, "--port", trim(mapping), flag }, 28)
     elseif what == "rm_port" then
-      local mapping = rex.ui.input{ title = "Port mapping to remove", placeholder = "e.g. 8080:8080" }
+      local mapping = rex.ui.input{ title = "Host port to stop publishing", placeholder = "e.g. 8080, 127.0.0.1:8080, or 8080/udp" }
       if not mapping or trim(mapping) == "" then return end
       local when = ask_apply_mode("Port changes require a restart")
       if not when then return end
@@ -723,11 +774,27 @@ function M.setup(opts)
       if mem ~= "" then args[#args + 1] = "--memory" args[#args + 1] = mem end
       local ok, res = pcall(run, args, 28)
       if ok then return res end
-      -- If live resize exceeded boot-time ceiling, offer restart with raised ceiling.
+      local err_msg = tostring(res or "")
+      local lower = err_msg:lower()
+      local is_ceiling = lower:find("max_cpus") or lower:find("max_memory")
+        or lower:find("ceiling") or lower:find("headroom") or lower:find("requires restart")
+      if not is_ceiling then
+        error(err_msg, 0)
+      end
+      -- Only raise ceilings that actually need raising, preserving existing maxima.
+      local info = inspect_safe(name)
+      local r = info.config and info.config.spec and info.config.spec.resources or {}
+      local cur_max_cpus = tonumber(r.max_cpus) or 0
       local retry = ask_apply_mode("Exceeds live headroom — restart to resize?")
       if not retry then return end
-      if cpus ~= "" then args[#args + 1] = "--max-cpus" args[#args + 1] = cpus end
-      if mem ~= "" then args[#args + 1] = "--max-memory" args[#args + 1] = mem end
+      if cpus ~= "" and (tonumber(cpus) or 0) > cur_max_cpus then
+        args[#args + 1] = "--max-cpus"
+        args[#args + 1] = cpus
+      end
+      if mem ~= "" and (lower:find("memory") or lower:find("max_memory")) then
+        args[#args + 1] = "--max-memory"
+        args[#args + 1] = mem
+      end
       args[#args + 1] = (retry == "restart" and "--restart" or "--next-start")
       return run(args, 28)
     elseif what == "add_env" then

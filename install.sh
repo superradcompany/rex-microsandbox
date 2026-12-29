@@ -30,7 +30,6 @@ loads_plugin() {
 }
 
 # Remove an exact line we added, preserving every other byte (including missing trailing newline).
-#   take_out <file> <exact-line> <1 to also drop one blank line right below it>
 take_out() {
   [ -f "$1" ] || return 0
   grep -q -x -F -e "$2" "$1" || return 0
@@ -62,26 +61,32 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo "")
-tmp=""
-if [ -n "$here" ] && [ -f "$here/bin/rex-msb" ]; then
+share_real=$(cd "$SHARE" 2>/dev/null && pwd || echo "$SHARE")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Never read from $SHARE when replacing $SHARE: fetch tarball if invoked from the installed copy.
+if [ -n "$here" ] && [ "$here" != "$share_real" ] && [ -f "$here/bin/rex-msb" ]; then
   src=$here
 else
   command -v curl >/dev/null 2>&1 || { say "curl is required to download rex-microsandbox"; exit 1; }
-  tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT
   curl -fsSL "$REPO_TARBALL" | tar -xz -C "$tmp"
   src=$(find "$tmp" -maxdepth 2 -name rex_microsandbox.lua -exec dirname {} \; | head -1)
   [ -n "$src" ] || { say "downloaded archive did not contain rex-microsandbox"; exit 1; }
 fi
 
-mkdir -p "$SHARE" "$BIN" "$REXDIR" "$STATE/ssh.d"
-rm -rf "${SHARE:?}/bin" "${SHARE:?}/sandbox"
-cp -R "$src/bin" "$src/sandbox" "$SHARE/"
-cp "$src/rex_microsandbox.lua" "$SHARE/rex_microsandbox.lua"
-[ -f "$src/install.sh" ] && cp "$src/install.sh" "$SHARE/install.sh"
-chmod +x "$SHARE/bin/rex-msb" "$SHARE/sandbox/setup.sh" "$SHARE/sandbox/project.sh"
+# Stage the new install separately before swapping into $SHARE.
+stage="$tmp/stage"
+mkdir -p "$stage" "$BIN" "$REXDIR" "$STATE/ssh.d" "$(dirname "$SHARE")"
+cp -R "$src/bin" "$src/sandbox" "$stage/"
+cp "$src/rex_microsandbox.lua" "$stage/rex_microsandbox.lua"
+[ -f "$src/install.sh" ] && cp "$src/install.sh" "$stage/install.sh"
+chmod +x "$stage/bin/rex-msb" "$stage/sandbox/setup.sh" "$stage/sandbox/project.sh"
+
+rm -rf "${SHARE:?}"
+mv "$stage" "$SHARE"
 ln -sf "$SHARE/bin/rex-msb" "$BIN/rex-msb"
-cp "$src/rex_microsandbox.lua" "$REXDIR/rex_microsandbox.lua"
+cp "$SHARE/rex_microsandbox.lua" "$REXDIR/rex_microsandbox.lua"
 
 touch "$INIT"
 if ! loads_plugin; then

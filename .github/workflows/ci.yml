@@ -44,3 +44,4 @@ jobs:
           sh test/check.sh
           sh test/install.sh
           sh test/cli.sh
+          rex do test/smoke.lua plugin="$PWD/rex_microsandbox.lua"
