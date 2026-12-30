@@ -669,13 +669,31 @@ function M.setup(opts)
     }
     if not what then return end
 
+    local function run_modify_with_restart_prompt(base_args, prompt_title)
+      local ok, res = pcall(run, base_args, 28)
+      if ok then return res end
+      local msg = tostring(res)
+      if msg:find("requires restart", 1, true) or msg:find("without a restart", 1, true) then
+        local when = ask_apply_mode(prompt_title)
+        if not when then return end
+        local retry = {}
+        for _, a in ipairs(base_args) do retry[#retry + 1] = a end
+        retry[#retry + 1] = (when == "restart" and "--restart" or "--next-start")
+        return run(retry, 45)
+      end
+      error(res, 0)
+    end
+
     if what == "add_secret" then
       local spec = rex.ui.input{
         title = "Secret (ENV@HOST[,HOST...])",
         placeholder = "e.g. GITHUB_TOKEN@api.github.com (value read from host env)",
       }
       if not spec or trim(spec) == "" then return end
-      return run({ "modify", name, "--secret", trim(spec) }, 28)
+      return run_modify_with_restart_prompt(
+        { "modify", name, "--secret", trim(spec) },
+        "Adding this secret requires a restart"
+      )
     elseif what == "rm_secret" then
       local info = inspect_safe(name)
       local entries = info.config and info.config.spec and info.config.spec.network
@@ -696,7 +714,10 @@ function M.setup(opts)
         key = rex.ui.input{ title = "Secret name to remove", placeholder = "e.g. GITHUB_TOKEN" }
       end
       if not key or trim(key) == "" then return end
-      return run({ "modify", name, "--secret-rm", trim(key) }, 28)
+      return run_modify_with_restart_prompt(
+        { "modify", name, "--secret-rm", trim(key) },
+        "Removing this secret requires a restart"
+      )
     elseif what == "add_mount" then
       local kind = rex.ui.pick{
         title = "Mount type",

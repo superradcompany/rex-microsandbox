@@ -158,6 +158,11 @@ msb_supports_dest_flags() {
 
 # Build clean env + destination flags so shell MSB_BACKEND/MSB_PROFILE never conflict
 # with a session's stored backend/profile.
+# Note: msb 0.8 rejects `--local`/`--remote` on `msb ssh`, so `ssh` uses MSB_BACKEND instead.
+msb_subcmd_uses_dest_flags() {
+  [ "${1:-}" != ssh ] && msb_supports_dest_flags
+}
+
 run_msb() { # backend profile [msb args...]
   local b=$1 p=$2
   shift 2
@@ -166,7 +171,7 @@ run_msb() { # backend profile [msb args...]
   [ -n "${REX_MSB_MSB_LIBKRUNFW_PATH:-}" ] && env_args+=("MSB_LIBKRUNFW_PATH=$REX_MSB_MSB_LIBKRUNFW_PATH")
   if [ -n "$p" ]; then
     env "${env_args[@]}" MSB_PROFILE="$p" "$MSB" "$@"
-  elif msb_supports_dest_flags; then
+  elif msb_subcmd_uses_dest_flags "${1:-}"; then
     if [ "$b" = cloud ]; then
       env "${env_args[@]}" "$MSB" --remote "$@"
     else
@@ -189,7 +194,7 @@ exec_msb() { # backend profile [msb args...]
   [ -n "${REX_MSB_MSB_LIBKRUNFW_PATH:-}" ] && env_args+=("MSB_LIBKRUNFW_PATH=$REX_MSB_MSB_LIBKRUNFW_PATH")
   if [ -n "$p" ]; then
     exec env "${env_args[@]}" MSB_PROFILE="$p" "$MSB" "$@"
-  elif msb_supports_dest_flags; then
+  elif msb_subcmd_uses_dest_flags "${1:-}"; then
     if [ "$b" = cloud ]; then
       exec env "${env_args[@]}" "$MSB" --remote "$@"
     else
@@ -1213,7 +1218,39 @@ cmd_modify() {
   have_session "$name"
   backend=$(field "$name" backend)
   profile=$(field "$name" profile)
-  run_msb "$backend" "$profile" modify "$name" "${mod_args[@]}"
+  local err_file out_file rc want_restart=0 a
+  for a in "${mod_args[@]}"; do
+    [ "$a" = --restart ] && want_restart=1
+  done
+  err_file=$(mktemp)
+  out_file=$(mktemp)
+  if run_msb "$backend" "$profile" modify "$name" "${mod_args[@]}" >"$out_file" 2>"$err_file"; then
+    cat "$out_file"
+    rm -f "$out_file" "$err_file"
+    return 0
+  fi
+  rc=$?
+  # Cloud sandboxes cannot be restarted directly by `msb modify --restart`;
+  # fall back to `--next-start` followed by explicit stop + start.
+  if [ "$want_restart" = 1 ] && grep -qi 'cannot be restarted by modify' "$err_file"; then
+    local next_args=()
+    for a in "${mod_args[@]}"; do
+      if [ "$a" = --restart ]; then
+        next_args+=(--next-start)
+      else
+        next_args+=("$a")
+      fi
+    done
+    rm -f "$out_file" "$err_file"
+    run_msb "$backend" "$profile" modify "$name" "${next_args[@]}" || return $?
+    run_msb "$backend" "$profile" stop "$name" >/dev/null 2>&1 || true
+    run_msb "$backend" "$profile" start "$name"
+    return $?
+  fi
+  cat "$out_file"
+  cat "$err_file" >&2
+  rm -f "$out_file" "$err_file"
+  return "$rc"
 }
 
 # Fast, bounded directory listing as JSON (zero per-entry process forks).
