@@ -118,6 +118,10 @@ case "$cmd" in
     rm -f "$DB/$name.json"
     ;;
   modify)
+    if [ -f "$DB/fail_modify" ]; then
+      echo "error: cannot modify without a restart" >&2
+      exit 1
+    fi
     echo '{"modified":true}'
     ;;
   exec)
@@ -497,3 +501,21 @@ rm -f "$MOCKDB/fail_create"
 [ ! -f "$STATE/sessions/failbox.pending.json" ] || fail "failed bootstrap left pending.json"
 [ ! -d "$STATE/sessions/failbox.creating.lock" ] || fail "failed bootstrap left lock dir"
 echo "ok (bootstrap-failure-cleanup)"
+
+# 14. modify propagates non-zero exit code + --in-terminal open wakes direct sandboxes non-blockingly
+run_cli new wakebox --image alpine --json >/dev/null
+: >"$MOCKDB/fail_modify"
+if run_cli modify wakebox --secret "GITHUB_TOKEN@api.github.com" >/dev/null 2>&1; then
+  rm -f "$MOCKDB/fail_modify"
+  fail "modify swallowed non-zero exit code from msb modify"
+fi
+rm -f "$MOCKDB/fail_modify"
+jq '.status = "Stopped"' "$MOCKDB/wakebox.json" >"$MOCKDB/wakebox.json.tmp" && mv "$MOCKDB/wakebox.json.tmp" "$MOCKDB/wakebox.json"
+: >"$MOCKDB/msb.log"
+wake_out=$(PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX="$FAKEBIN/rex-mock" bash "$here/bin/rex-msb" open wakebox --in-terminal --json)
+printf '%s' "$wake_out" | jq -e '.state == "waking" and (.session_id | length) > 0' >/dev/null ||
+  fail "--in-terminal open did not return waking session immediately: $wake_out"
+grep -q '^start ' "$MOCKDB/msb.log" && fail "--in-terminal open blocked on msb start instead of delegating to attach"
+run_cli delete wakebox --yes >/dev/null
+echo "ok (modify-rc-and-nonblocking-wake)"

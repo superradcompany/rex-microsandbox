@@ -316,7 +316,7 @@ function M.setup(opts)
       end
       return { name = name, window_id = w and w.window_id }
     end
-    local res = run({ "open", name, "--json" }, 60, "The sandbox may still be starting. Try again in a moment.")
+    local res = run({ "open", name, "--in-terminal", "--json" }, 60, "The sandbox may still be starting. Try again in a moment.")
     select_session(res)
     return res
   end
@@ -625,14 +625,14 @@ function M.setup(opts)
   end
 
   local function open_session(name)
-    local res = run({ "open", name, "--json" }, 60, "The sandbox may still be starting. Try again in a moment.")
+    local res = run({ "open", name, "--in-terminal", "--json" }, 60, "The sandbox may still be starting. Try again in a moment.")
     select_session(res)
     return res
   end
 
   local function state_icon(state)
     if state == "running" or state == "awake" then return "terminal" end
-    if state == "stopped" or state == "asleep" or state == "paused" then return "clock" end
+    if state == "stopped" or state == "asleep" or state == "paused" or state == "starting" or state == "waking" then return "clock" end
     return "package"
   end
 
@@ -1044,14 +1044,18 @@ function M.setup(opts)
       }
       if not choice then return end
       if choice == "__new__" then
+        local backend, profile = pick_backend()
+        if not backend then return end
         local src = args.image and { image = args.image } or pick_source()
         if not src then return end
+        src.backend = backend
+        src.profile = profile
         local name = rex.ui.input{ title = "Sandbox name", placeholder = "Leave blank for auto-generated" }
         if name == nil then return end
         local can_tab = (rex.session and rex.session.new_window and rex.layout and rex.layout.block)
           or (ctx and ctx.session_id and rex.call)
         if not can_tab then
-          return create_session({ name = trim(name), image = src.image, file = src.file })
+          return create_session({ name = trim(name), backend = backend, profile = profile, image = src.image, file = src.file })
         end
         local create_args = { "new", "--no-rex-session", "--prepare", "--json" }
         if trim(name) ~= "" then create_args[#create_args + 1] = trim(name) end

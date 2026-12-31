@@ -554,6 +554,18 @@ rex_open_direct_session() { # name
   printf '%s' "$r" | jq -r '.session_id // empty'
 }
 
+rex_session_has_live_block() { # name
+  local name=$1 sid owned_ids blocks_json live_owned
+  sid=$(field "$name" rex_session_id)
+  [ -n "$sid" ] && rex_session_exists "$sid" || return 1
+  owned_ids=$(jq -c '.rex_block_ids // []' "$(session_file "$name")" 2>/dev/null || echo '[]')
+  blocks_json=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$sid" '{session_id: $s}')" 2>/dev/null || echo '')
+  printf '%s' "$blocks_json" | jq -e 'type == "object" and (.blocks | type == "array")' >/dev/null 2>&1 || return 1
+  live_owned=$(printf '%s' "$blocks_json" | jq --argjson ids "$owned_ids" \
+    '[.blocks[]? | select(.block_id as $b | ($ids | index($b)) != null)] | length' 2>/dev/null || echo 0)
+  [ "${live_owned:-0}" -gt 0 ]
+}
+
 rex_open_bootstrap_session() { # name
   local name=$1 cmd r sid new_bid cur
   cmd=$(jq -cn --arg self "$SELF" --arg n "$name" --arg home "$STATE" \
@@ -1423,11 +1435,12 @@ cmd_list() {
 }
 
 cmd_wake() {
-  local name="" into_tab="" backend profile mode image slug user was st t0 rsid="" rhid=""
+  local name="" into_tab="" in_terminal="" backend profile mode image slug user was st t0 rsid="" rhid=""
   for a in "$@"; do
     case "$a" in
       --json) JSON=1 ;;
       --into-tab) into_tab=1 ;;
+      --in-terminal) in_terminal=1 ;;
       *) name=$a ;;
     esac
   done
@@ -1454,6 +1467,29 @@ cmd_wake() {
          + (if $rsid != "" then {session_id: $rsid} else {} end)'
     else
       echo "$name is still starting"
+    fi
+    return 0
+  fi
+
+  # Direct mode with --in-terminal (native attach/ssh): when no owned sandbox tab is open yet,
+  # open the Rex session immediately and let `rex-msb attach` wake the microVM live in the terminal.
+  if [ -n "$in_terminal" ] && [ -z "$into_tab" ] && [ "$mode" = direct ] &&
+    { [ "$backend" != cloud ] || [ "$CLOUD_DIRECT_SSH" != openssh ]; } &&
+    use_rex && ! rex_session_has_live_block "$name"; then
+    rsid=$(rex_open_direct_session "$name" || true)
+    if [ "$(host_tabs_probe)" = yes ]; then
+      "$SELF" tabs --start >/dev/null 2>&1 || true
+    fi
+    if [ -n "$rsid" ]; then
+      write_session "$name" "$backend" "$profile" "$mode" "$image" "$slug" "${user:-$GUEST_USER}" "$rsid" "$rhid" || true
+    fi
+    if [ -n "$JSON" ]; then
+      jq -cn --arg name "$name" --arg backend "$backend" --arg mode "$mode" --arg rsid "$rsid" \
+        --argjson ms "$(($(now_ms) - t0))" \
+        '{name: $name, backend: $backend, mode: $mode, state: "waking", ms: $ms}
+         + (if $rsid != "" then {session_id: $rsid} else {} end)'
+    else
+      echo "opening $name…"
     fi
     return 0
   fi
@@ -1717,12 +1753,13 @@ cmd_modify() {
   done
   err_file=$(mktemp)
   out_file=$(mktemp)
-  if run_msb "$backend" "$profile" modify "$name" "${mod_args[@]}" >"$out_file" 2>"$err_file"; then
+  rc=0
+  run_msb "$backend" "$profile" modify "$name" "${mod_args[@]}" >"$out_file" 2>"$err_file" || rc=$?
+  if [ "$rc" -eq 0 ]; then
     cat "$out_file"
     rm -f "$out_file" "$err_file"
     return 0
   fi
-  rc=$?
   # Cloud sandboxes cannot be restarted directly by `msb modify --restart`;
   # fall back to `--next-start` followed by explicit stop + start.
   if [ "$want_restart" = 1 ] && grep -qi 'cannot be restarted by modify' "$err_file"; then
