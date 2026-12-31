@@ -20,6 +20,9 @@
 #     --task <text>              initial task prompt for the agent
 #     --custom <path>            optional guest setup script (rex-host mode)
 #     --no-rex-session           create the sandbox without opening a Rex session
+#     --in-terminal              open a Rex session immediately and stream creation live
+#     --prepare                  validate and save pending creation state for `rex-msb bootstrap`
+#   rex-msb bootstrap <name>   run a prepared sandbox creation live in the terminal and attach
 #   rex-msb list               list managed sandboxes with live state
 #   rex-msb inspect <name>     inspect sandbox configuration and status [--json]
 #   rex-msb modify <name>      modify a sandbox live or on restart (secrets, mounts, ports, CPU/mem, env)
@@ -55,7 +58,7 @@ ROOT=$(cd -P "$(dirname "$src")/.." && pwd)
 SELF=$ROOT/bin/rex-msb
 
 STATE=${REX_MSB_HOME:-$HOME/.config/rex-microsandbox}
-mkdir -p "$STATE/sessions" "$STATE/pending" "$STATE/ssh.d" "$STATE/known_hosts.d"
+mkdir -p "$STATE/sessions" "$STATE/ssh.d" "$STATE/known_hosts.d"
 
 # Read plain KEY=value config lines without executing them. Environment wins.
 if [ -f "$STATE/config" ]; then
@@ -130,9 +133,78 @@ valid_name() { printf '%s' "$1" | grep -Eq '^[a-z0-9][a-z0-9-]{0,30}$'; }
 # Matches ENV@HOST[,HOST...] and msb 0.8+ ENV[:OPTIONS]@HOST[,HOST...]; rejects inline ENV=VALUE@HOST.
 valid_secret() { printf '%s' "$1" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*(:[^@[:space:]]+)?@[A-Za-z0-9.*,-]+$'; }
 session_file() { echo "$STATE/sessions/$1.json"; }
+pending_file() { echo "$STATE/sessions/$1.pending.json"; }
+creating_lock_dir() { echo "$STATE/sessions/$1.creating.lock"; }
 field() { jq -r --arg k "$2" '.[$k] // empty' "$(session_file "$1")" 2>/dev/null; }
 have_session() { [ -f "$(session_file "$1")" ] || die "no Microsandbox session named $1. Run: rex-msb list"; }
 use_rex() { [ "$REX" != none ] && command -v "$REX" >/dev/null 2>&1; }
+
+is_bootstrapping() { # name
+  local lock pid
+  lock=$(creating_lock_dir "$1")
+  [ -d "$lock" ] || return 1
+  if [ -f "$lock/pid" ]; then
+    pid=$(cat "$lock/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    return 1
+  fi
+  return 0
+}
+
+abs_path() { # path
+  local p=$1 dir base
+  case "$p" in
+    \~) p="$HOME" ;;
+    \~/*) p="$HOME/${p#\~/}" ;;
+  esac
+  case "$p" in
+    /*) printf '%s' "$p" ;;
+    *)
+      dir=$(dirname "$p")
+      base=$(basename "$p")
+      if [ -d "$dir" ]; then
+        dir=$(cd "$dir" 2>/dev/null && pwd)
+        if [ "$base" = "." ]; then
+          printf '%s' "$dir"
+        elif [ "$dir" = "/" ]; then
+          printf '/%s' "$base"
+        else
+          printf '%s/%s' "$dir" "$base"
+        fi
+      else
+        printf '%s/%s' "$(pwd)" "$p"
+      fi
+      ;;
+  esac
+}
+
+normalize_mount_spec() { # SRC:DST[:OPTS]
+  local spec=$1 src rest
+  src=${spec%%:*}
+  rest=${spec#*:}
+  if [ "$src" = "$spec" ]; then
+    printf '%s' "$spec"
+    return 0
+  fi
+  case "$src" in
+    \~ | \~/* | /* | .* | */*)
+      printf '%s:%s' "$(abs_path "$src")" "$rest"
+      ;;
+    *)
+      printf '%s' "$spec"
+      ;;
+  esac
+}
+
+json_array() {
+  if [ $# -eq 0 ]; then
+    printf '[]'
+    return 0
+  fi
+  printf '%s\0' "$@" | jq -Rs 'split("\u0000")[:-1]'
+}
 
 # ------------------------------------------------------------------------------------------------ msb helpers
 
@@ -336,7 +408,7 @@ ensure_key() {
 
 ensure_local_key_authorized() {
   ensure_key
-  run_msb local "" ssh authorize --file "$STATE/id_ed25519.pub" >/dev/null 2>&1 || die "could not authorize SSH key with msb ssh authorize"
+  run_msb local "" ssh authorize --file "$STATE/id_ed25519.pub" >/dev/null 2>&1
 }
 
 write_ssh_entry() { # name backend slug user
@@ -370,13 +442,17 @@ EOF
   fi
 }
 
-write_session() { # name backend profile mode image slug user [rex_session_id] [rex_host_id] [rex_block_ids_json]
+write_session() { # name backend profile mode image slug user [rex_session_id] [rex_host_id] [rex_block_ids_json] [creating]
   local name=$1 backend=$2 profile=$3 mode=$4 image=$5 slug=$6 user=$7
   local rsid=${8:-$(field "$name" rex_session_id)}
   local rhid=${9:-$(field "$name" rex_host_id)}
   local rbids=${10:-}
+  local creating=${11:-}
   if [ -z "$rbids" ]; then
     rbids=$(jq -c '.rex_block_ids // []' "$(session_file "$name")" 2>/dev/null || echo '[]')
+  fi
+  if [ -z "$creating" ]; then
+    creating=$(jq -r 'if .creating == true then "true" else "false" end' "$(session_file "$name")" 2>/dev/null || echo 'false')
   fi
   local created now
   created=$(field "$name" created)
@@ -392,9 +468,11 @@ write_session() { # name backend profile mode image slug user [rex_session_id] [
     --arg rsid "$rsid" \
     --arg rhid "$rhid" \
     --argjson rbids "${rbids:-[]}" \
+    --argjson creating "$creating" \
     --arg created "${created:-$now}" \
     '{name: $name, backend: $backend, profile: $profile, mode: $mode, image: $image, slug: $slug, user: $user,
-      rex_session_id: $rsid, rex_host_id: $rhid, rex_block_ids: $rbids, created: $created}' \
+      rex_session_id: $rsid, rex_host_id: $rhid, rex_block_ids: $rbids, created: $created}
+     + (if $creating then {creating: true} else {} end)' \
     >"$(session_file "$name").tmp" && mv "$(session_file "$name").tmp" "$(session_file "$name")"
 }
 
@@ -476,33 +554,24 @@ rex_open_direct_session() { # name
   printf '%s' "$r" | jq -r '.session_id // empty'
 }
 
-rex_open_boot_session() { # name
-  local name=$1 r cmd sid bid tmp
+rex_open_bootstrap_session() { # name
+  local name=$1 cmd r sid new_bid cur
   cmd=$(jq -cn --arg self "$SELF" --arg n "$name" --arg home "$STATE" \
-    '["/usr/bin/env", ("REX_MSB_HOME=" + $home), $self, "boot", $n]')
-  r=$("$REX" api call session.create "$(jq -cn --arg n "$(rex_label "$name")" --arg l "$name" --argjson c "$cmd" \
+    '["/usr/bin/env", ("REX_MSB_HOME=" + $home), $self, "bootstrap", $n]')
+  r=$("$REX" api call session.create "$(jq -cn --arg n "$(rex_label "$name")" --arg l "Starting $name" --argjson c "$cmd" \
     '{label: $n, initial_windows: [{window_label: $l, layout: {block: {flavor: "com.superlogical.terminal.shell", label: $l, options: {shell: "none", command: $c}}}}]}')" 2>&1) || {
     say "could not create Rex session $name: $(printf '%s' "$r" | tail -1)"
     return 1
   }
   sid=$(printf '%s' "$r" | jq -r '.session_id // empty' 2>/dev/null)
-  bid=$(printf '%s' "$r" | jq -r '.initial_windows[0].block_ids[0] // empty' 2>/dev/null)
-  tmp=$(mktemp "$STATE/pending/$name.rex.XXXXXX") || return 1
-  jq -n --arg s "$sid" --arg b "$bid" '{rex_session_id: $s, rex_block_id: $b}' >"$tmp" &&
-    mv -f "$tmp" "$(pending_rex_file "$name")" || { rm -f "$tmp"; return 1; }
+  new_bid=$(printf '%s' "$r" | jq -r '.initial_windows[0].block_ids[0] // empty' 2>/dev/null)
+  cur=$(jq -c --arg b "$new_bid" \
+    'if $b != "" then (((.rex_block_ids // []) + [$b]) | unique) else (.rex_block_ids // []) end' \
+    "$(session_file "$name")" 2>/dev/null || echo '[]')
+  write_session "$name" "$(field "$name" backend)" "$(field "$name" profile)" "$(field "$name" mode)" \
+    "$(field "$name" image)" "$(field "$name" slug)" "$(field "$name" user)" \
+    "$sid" "$(field "$name" rex_host_id)" "$cur" true || return 1
   printf '%s' "$sid"
-}
-
-rex_session_has_live_block() { # name
-  local name=$1 sid owned_ids blocks_json live_owned
-  sid=$(field "$name" rex_session_id)
-  [ -n "$sid" ] && rex_session_exists "$sid" || return 1
-  owned_ids=$(jq -c '.rex_block_ids // []' "$(session_file "$name")" 2>/dev/null || echo '[]')
-  blocks_json=$("$REX" api call session.list_blocks "$(jq -cn --arg s "$sid" '{session_id: $s}')" 2>/dev/null || echo '')
-  printf '%s' "$blocks_json" | jq -e 'type == "object" and (.blocks | type == "array")' >/dev/null 2>&1 || return 1
-  live_owned=$(printf '%s' "$blocks_json" | jq --argjson ids "$owned_ids" \
-    '[.blocks[]? | select(.block_id as $b | ($ids | index($b)) != null)] | length' 2>/dev/null || echo 0)
-  [ "${live_owned:-0}" -gt 0 ]
 }
 
 rex_open_host_tab() { # name hostid
@@ -699,69 +768,91 @@ upload_guest_bundle() { # name backend profile mode
   fi
 }
 
-# ------------------------------------------------------------------------------------------------ new, boot
+# ------------------------------------------------------------------------------------------------ new & bootstrap
 
-N_CREATED="" N_NAME="" N_BACKEND="" N_PROFILE="" N_OK="" BOOT_INTERRUPTED=0
+N_CREATED="" N_CREATING="" N_NAME="" N_BACKEND="" N_PROFILE="" N_OK=""
+N_CHILD_PID="" N_INTERRUPTED="" N_EXISTED_BEFORE="" N_LOCK="" N_REMOVE_META=""
 
-pending_file() { echo "$STATE/pending/$1.json"; }
-pending_rex_file() { echo "$STATE/pending/$1.rex.json"; }
-pending_pid_file() { echo "$STATE/pending/$1.pid"; }
-
-pending_is_live() {
-  local pf p
-  pf=$(pending_pid_file "$1")
-  [ -f "$pf" ] || return 1
-  p=$(head -1 "$pf" 2>/dev/null | tr -cd 0-9)
-  [ -n "$p" ] && kill -0 "$p" 2>/dev/null
-}
-
-pending_is_recent() {
-  local f=$1 mtime now
-  [ -f "$f" ] || return 1
-  mtime=$(stat -f %m "$f" 2>/dev/null || stat -c %Y "$f" 2>/dev/null || echo 0)
-  now=$(date +%s)
-  [ $((now - mtime)) -lt 10 ]
-}
-
-clear_pending() {
-  rm -f "$(pending_file "$1")" "$(pending_rex_file "$1")" "$(pending_pid_file "$1")"
-}
-
-json_array() {
-  if [ $# -eq 0 ]; then
-    echo '[]'
-  else
-    jq -cn '$ARGS.positional' --args -- "$@"
+stop_tracked_child() {
+  local pid=$1 i=0
+  [ -n "$pid" ] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 30 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
   fi
+  wait "$pid" 2>/dev/null || true
+}
+
+on_new_signal() {
+  N_INTERRUPTED=1
+  exit "$1"
 }
 
 cleanup_new() {
-  [ -n "$N_OK" ] && return 0
-  if [ -n "$N_CREATED" ] && [ -n "$N_NAME" ]; then
-    say "cleaning up half-created sandbox $N_NAME"
-    if run_msb "$N_BACKEND" "$N_PROFILE" rm --force "$N_NAME" >/dev/null 2>&1; then
-      rm -f "$(session_file "$N_NAME")" "$STATE/ssh.d/$N_NAME.conf" "$STATE/known_hosts.d/$N_NAME"
-    else
-      say "warning: automatic cleanup of $N_NAME failed; remove manually with: msb rm --force $N_NAME"
+  if [ -n "$N_OK" ]; then
+    [ -n "$N_LOCK" ] && rm -rf "$N_LOCK"
+    return 0
+  fi
+  if [ -n "$N_CHILD_PID" ]; then
+    stop_tracked_child "$N_CHILD_PID"
+    N_CHILD_PID=""
+  fi
+  if [ -n "$N_NAME" ]; then
+    local should_rm=""
+    if [ -n "$N_CREATED" ]; then
+      should_rm=1
+    elif [ "$N_EXISTED_BEFORE" = 0 ] && [ -n "$N_CREATING" ]; then
+      msb_state_into "$N_NAME" "$N_BACKEND" "$N_PROFILE"
+      [ "$MSB_STATE" != gone ] && [ "$MSB_STATE" != unknown ] && should_rm=1
+    fi
+    if [ -n "$should_rm" ]; then
+      if [ -n "$N_INTERRUPTED" ]; then
+        say "cancelled; cleaning up sandbox $N_NAME"
+      else
+        say "cleaning up half-created sandbox $N_NAME"
+      fi
+      if run_msb "$N_BACKEND" "$N_PROFILE" rm --force "$N_NAME" >/dev/null 2>&1; then
+        rm -f "$(session_file "$N_NAME")" "$(pending_file "$N_NAME")" \
+          "$STATE/ssh.d/$N_NAME.conf" "$STATE/known_hosts.d/$N_NAME"
+      else
+        say "warning: automatic cleanup of $N_NAME failed; remove manually with: msb rm --force $N_NAME"
+        rm -f "$(pending_file "$N_NAME")"
+      fi
+    elif [ -n "$N_REMOVE_META" ]; then
+      rm -f "$(session_file "$N_NAME")" "$(pending_file "$N_NAME")" \
+        "$STATE/ssh.d/$N_NAME.conf" "$STATE/known_hosts.d/$N_NAME"
     fi
   fi
+  [ -n "$N_LOCK" ] && rm -rf "$N_LOCK"
 }
 
-cleanup_boot() {
-  [ -n "$N_NAME" ] && clear_pending "$N_NAME"
-  cleanup_new
-  if [ -z "$N_OK" ] && [ "${BOOT_INTERRUPTED:-0}" != 1 ] && [ -t 0 ]; then
-    printf '\nPress Enter to close this tab.'
-    read -r -t 600 _ || true
+run_msb_create_tracked() { # quiet(0|1) errfile backend profile [create_args...]
+  local quiet=$1 errfile=$2 backend=$3 profile=$4 rc=0
+  shift 4
+  msb_supports_dest_flags >/dev/null 2>&1 || true
+  N_CREATING=1
+  if [ "$quiet" = 1 ]; then
+    ( trap - INT; exec_msb "$backend" "$profile" "$@" ) >/dev/null 2>"$errfile" &
+  else
+    ( trap - INT; exec_msb "$backend" "$profile" "$@" ) &
   fi
+  N_CHILD_PID=$!
+  wait "$N_CHILD_PID" || rc=$?
+  N_CHILD_PID=""
+  return "$rc"
 }
 
 cmd_new() {
   local name="" backend="$BACKEND" profile="$PROFILE" backend_explicit="" profile_explicit=""
   local mode="$MODE" image="" image_explicit=""
   local cpus="$CPUS" memory="$MEMORY" idle="$IDLE_MINUTES" custom="$CUSTOM"
-  local repo="" agent="" task="" no_rex_session="" no_net="${REX_MSB_NO_NET:-}"
-  local in_terminal="" prepare=""
+  local repo="" agent="" task="" no_rex_session="" in_terminal="" prepare_only=""
+  local no_net="${REX_MSB_NO_NET:-}"
   local secrets=() mounts=() net_rules=() files=() msb_args=()
   local s
 
@@ -789,7 +880,7 @@ cmd_new() {
       --json) JSON=1 ;;
       --no-rex-session) no_rex_session=1 ;;
       --in-terminal) in_terminal=1 ;;
-      --prepare) prepare=1 ;;
+      --prepare) prepare_only=1 ;;
       --backend) backend=$2; backend_explicit=1; shift ;;
       --profile) profile=$2; profile_explicit=1; shift ;;
       --no-profile) profile=""; profile_explicit=1 ;;
@@ -834,24 +925,25 @@ cmd_new() {
   [ -n "$name" ] || name="msb-$(openssl rand -hex 2 2>/dev/null || printf '%04x' $$)"
   valid_name "$name" || die "sandbox name must be lowercase letters, digits, and dashes (max 31 chars)"
   [ ! -e "$(session_file "$name")" ] || die "a session named $name already exists. Run: rex-msb open $name"
-  if [ -f "$(pending_file "$name")" ]; then
-    if pending_is_live "$name" || pending_is_recent "$(pending_file "$name")"; then
-      die "a session named $name is already being created"
-    fi
-    clear_pending "$name"
+  if [ -n "$custom" ]; then
+    custom=$(abs_path "$custom")
+    [ -f "$custom" ] || die "custom setup file not found: $custom"
+    [ "$(wc -c <"$custom")" -le 65536 ] || die "custom setup file exceeds 64 KB: $custom"
   fi
-  [ -z "$custom" ] || [ -f "$custom" ] || die "custom setup file not found: $custom"
-  [ -z "$custom" ] || [ "$(wc -c <"$custom")" -le 65536 ] || die "custom setup file exceeds 64 KB: $custom"
 
   local expanded_files=() f
   for f in "${files[@]+"${files[@]}"}"; do
-    case "$f" in
-      \~/*) f="$HOME/${f#\~/}" ;;
-    esac
+    f=$(abs_path "$f")
     [ -f "$f" ] || die "Sandboxfile not found: $f"
     expanded_files+=("$f")
   done
   files=("${expanded_files[@]+"${expanded_files[@]}"}")
+
+  local normalized_mounts=()
+  for s in "${mounts[@]+"${mounts[@]}"}"; do
+    normalized_mounts+=("$(normalize_mount_spec "$s")")
+  done
+  mounts=("${normalized_mounts[@]+"${normalized_mounts[@]}"}")
 
   if [ "${#files[@]}" -eq 0 ] && [ -z "$image_explicit" ]; then
     image="$IMAGE"
@@ -864,62 +956,100 @@ cmd_new() {
   for s in "${secrets[@]+"${secrets[@]}"}"; do
     valid_secret "$s" || die "invalid --secret '$s' (expected ENV[:OPTIONS]@HOST[,HOST...]; never inline raw values)"
   done
-
-  # Instant terminal-attached creation: open the Rex tab immediately so image pulls and
-  # cold microVM boots stream live progress in the terminal with no Lua action timeout.
-  if [ -n "$prepare" ] || { [ -n "$in_terminal" ] && [ -z "$no_rex_session" ] && use_rex; }; then
-    local display_hint="$image"
-    if [ -z "$display_hint" ] && [ "${#files[@]}" -gt 0 ]; then
-      display_hint="sandboxfile:$(basename "${files[0]}")"
-    fi
-    local created_at tmp_spec files_j secrets_j mounts_j rules_j extra_j await_rex=false
-    [ -n "$in_terminal" ] && [ -z "$prepare" ] && await_rex=true
-    created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    files_j=$(json_array "${files[@]+"${files[@]}"}")
-    secrets_j=$(json_array "${secrets[@]+"${secrets[@]}"}")
-    mounts_j=$(json_array "${mounts[@]+"${mounts[@]}"}")
-    rules_j=$(json_array "${net_rules[@]+"${net_rules[@]}"}")
-    extra_j=$(json_array "${msb_args[@]+"${msb_args[@]}"}")
-    tmp_spec=$(mktemp "$STATE/pending/$name.XXXXXX") || die "could not create pending spec for $name"
-    jq -n \
-      --arg name "$name" --arg backend "$backend" --arg profile "$profile" \
-      --arg mode "$mode" --arg image "$image" --arg display "$display_hint" \
-      --arg cpus "$cpus" --arg memory "$memory" --arg idle "$idle" \
-      --arg no_net "$no_net" --arg custom "$custom" \
-      --arg repo "$repo" --arg agent "$agent" --arg task "$task" \
-      --arg created "$created_at" \
-      --argjson await_rex "$await_rex" \
-      --argjson files "$files_j" --argjson secrets "$secrets_j" \
-      --argjson mounts "$mounts_j" --argjson net_rules "$rules_j" \
-      --argjson msb_args "$extra_j" \
-      '{name: $name, backend: $backend, profile: $profile, mode: $mode, image: $image, display_image: $display, cpus: $cpus, memory: $memory, idle: $idle, no_net: $no_net, custom: $custom, repo: $repo, agent: $agent, task: $task, await_rex_meta: $await_rex, files: $files, secrets: $secrets, mounts: $mounts, net_rules: $net_rules, msb_args: $msb_args, created: $created}' \
-      >"$tmp_spec" && mv -f "$tmp_spec" "$(pending_file "$name")" || { rm -f "$tmp_spec"; die "failed to write pending spec for $name"; }
-
-    local boot_rsid=""
-    if [ -n "$in_terminal" ] && [ -z "$prepare" ]; then
-      boot_rsid=$(rex_open_boot_session "$name") || {
-        clear_pending "$name"
-        die "could not open Rex session for $name"
-      }
-    fi
-
-    if [ -n "$JSON" ]; then
-      jq -cn \
-        --arg name "$name" --arg backend "$backend" --arg mode "$mode" \
-        --arg image "$display_hint" --arg rsid "$boot_rsid" \
-        '{name: $name, backend: $backend, mode: $mode, image: $image, state: "creating"}
-         + (if $rsid != "" then {session_id: $rsid} else {} end)'
-    else
-      echo "creating $name ($backend, $mode, $display_hint)…"
-    fi
-    return 0
-  fi
-
   project_json "$name" "$repo" "$agent" "$task"
   CUSTOM=$custom
 
   local t0
   t0=$(now_ms)
+
+  # Fail fast before opening a terminal or creating if an untracked sandbox with this name already exists.
+  local existed_before="unknown"
+  msb_state_into "$name" "$backend" "$profile"
+  case "$MSB_STATE" in
+    gone) existed_before=0 ;;
+    unknown) existed_before=unknown ;;
+    *) die "sandbox '$name' already exists ($MSB_STATE). Remove it with: msb rm --force $name" ;;
+  esac
+
+  # Deferred live-terminal creation: open Rex immediately and stream `msb create` in `rex-msb bootstrap`.
+  if [ -n "$prepare_only" ] || { [ -n "$in_terminal" ] && [ -z "$no_rex_session" ] && use_rex; }; then
+    local init_image="$image"
+    if [ -z "$init_image" ] && [ "${#files[@]}" -gt 0 ]; then
+      init_image="sandboxfile:$(basename "${files[0]}")"
+    fi
+
+    N_NAME=$name
+    N_BACKEND=$backend
+    N_PROFILE=$profile
+    N_EXISTED_BEFORE=$existed_before
+    N_REMOVE_META=1
+    trap cleanup_new EXIT
+    trap 'on_new_signal 130' INT
+    trap 'on_new_signal 143' TERM HUP
+
+    write_session "$name" "$backend" "$profile" "$mode" "$init_image" "" "$GUEST_USER" "" "" "[]" true ||
+      die "failed to persist session metadata for $name"
+
+    local rsid=""
+    if [ -z "$prepare_only" ]; then
+      rsid=$(rex_open_bootstrap_session "$name") || die "could not create Rex session for $name"
+    fi
+
+    local files_json secrets_json mounts_json net_rules_json msb_args_json no_net_json
+    files_json=$(json_array "${files[@]+"${files[@]}"}")
+    secrets_json=$(json_array "${secrets[@]+"${secrets[@]}"}")
+    mounts_json=$(json_array "${mounts[@]+"${mounts[@]}"}")
+    net_rules_json=$(json_array "${net_rules[@]+"${net_rules[@]}"}")
+    msb_args_json=$(json_array "${msb_args[@]+"${msb_args[@]}"}")
+    if [ -n "$no_net" ] && [ "$no_net" != 0 ] && [ "$no_net" != false ]; then
+      no_net_json=true
+    else
+      no_net_json=false
+    fi
+
+    jq -n \
+      --arg name "$name" \
+      --arg backend "$backend" \
+      --arg profile "$profile" \
+      --arg mode "$mode" \
+      --arg image "$image" \
+      --arg cpus "$cpus" \
+      --arg memory "$memory" \
+      --arg idle "$idle" \
+      --arg custom "$custom" \
+      --arg project "$PROJECT" \
+      --arg existed_before "$existed_before" \
+      --argjson no_net "$no_net_json" \
+      --argjson files "$files_json" \
+      --argjson secrets "$secrets_json" \
+      --argjson mounts "$mounts_json" \
+      --argjson net_rules "$net_rules_json" \
+      --argjson msb_args "$msb_args_json" \
+      '{name: $name, backend: $backend, profile: $profile, mode: $mode, image: $image,
+        cpus: $cpus, memory: $memory, idle: $idle, custom: $custom, project: $project,
+        existed_before: $existed_before, no_net: $no_net, files: $files, secrets: $secrets,
+        mounts: $mounts, net_rules: $net_rules, msb_args: $msb_args}' \
+      >"$(pending_file "$name").tmp" && mv "$(pending_file "$name").tmp" "$(pending_file "$name")" ||
+      die "failed to persist pending creation state for $name"
+
+    N_OK=1
+    trap - EXIT INT TERM HUP
+
+    if [ -n "$JSON" ]; then
+      jq -cn \
+        --arg name "$name" \
+        --arg backend "$backend" \
+        --arg mode "$mode" \
+        --arg image "$init_image" \
+        --arg rsid "$rsid" \
+        --argjson ms "$(($(now_ms) - t0))" \
+        '{name: $name, backend: $backend, mode: $mode, image: $image, creating: true, ms: $ms}
+         + (if $rsid != "" then {session_id: $rsid} else {} end)'
+    else
+      echo "$name is starting ($backend, $mode, $init_image). Run: rex-msb bootstrap $name"
+    fi
+    return 0
+  fi
 
   local create_args=(create)
   for f in "${files[@]+"${files[@]}"}"; do
@@ -951,11 +1081,14 @@ cmd_new() {
   N_NAME=$name
   N_BACKEND=$backend
   N_PROFILE=$profile
+  N_EXISTED_BEFORE=$existed_before
   trap cleanup_new EXIT
+  trap 'on_new_signal 130' INT
+  trap 'on_new_signal 143' TERM HUP
 
   local errfile
   errfile=$(mktemp "${TMPDIR:-/tmp}/rex-msb-create.XXXXXX")
-  if ! run_msb "$backend" "$profile" "${create_args[@]}" >/dev/null 2>"$errfile"; then
+  if ! run_msb_create_tracked 1 "$errfile" "$backend" "$profile" "${create_args[@]}"; then
     local why
     why=$(tail -3 "$errfile" 2>/dev/null | tr '\n' ' ')
     rm -f "$errfile"
@@ -971,7 +1104,7 @@ cmd_new() {
       die "could not resolve Microsandbox Cloud SSH slug for $name (set MSB_API_KEY or configure api_key_ref in your cloud profile, or use direct mode with native msb ssh)"
     fi
   elif [ "$backend" = local ] && [ "$mode" = rex-host ]; then
-    ensure_local_key_authorized
+    ensure_local_key_authorized || die "could not authorize SSH key with msb ssh authorize"
   fi
 
   if [ "$mode" = rex-host ] || [ -n "$PROJECT" ]; then
@@ -987,7 +1120,7 @@ cmd_new() {
       jq -r '.config.spec.image.Oci.reference // .config.spec.image.reference // .image // empty' 2>/dev/null || true)
     [ -n "$display_image" ] || display_image="sandboxfile:$(basename "${files[0]}")"
   fi
-  write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER" "" "" ||
+  write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER" "" "" "" false ||
     die "failed to persist session metadata for $name"
 
   local rsid="" rhid="" host=""
@@ -1010,13 +1143,13 @@ cmd_new() {
       fi
     fi
     if [ -n "$rsid" ] || [ -n "$rhid" ]; then
-      write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER" "$rsid" "$rhid" ||
+      write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER" "$rsid" "$rhid" "" false ||
         die "failed to persist Rex session IDs for $name"
     fi
   fi
 
   N_OK=1
-  trap - EXIT
+  trap - EXIT INT TERM HUP
 
   if [ -n "$JSON" ]; then
     jq -cn \
@@ -1037,59 +1170,106 @@ cmd_new() {
   fi
 }
 
-# Interactive creation inside a Rex terminal block. Idempotent: if the session already
-# exists (e.g. pane restart), jumps straight to `rex-msb attach`.
-cmd_boot() {
+bootstrap_fail() { # msg [rc]
+  local msg=$1 rc=${2:-1}
+  [ "$rc" -ne 0 ] 2>/dev/null || rc=1
+  say "$msg"
+  cleanup_new
+  trap - EXIT INT TERM HUP
+  if [ -t 0 ] && [ -t 1 ]; then
+    printf '\nPress Enter to close this tab.' >&2
+    read -r -t 600 _ || true
+  fi
+  exit "$rc"
+}
+
+cmd_bootstrap() {
   local name=${1:-}
-  [ -n "$name" ] || die "usage: rex-msb boot <name>"
-  valid_name "$name" || die "invalid sandbox name: $name"
+  [ -n "$name" ] || die "usage: rex-msb bootstrap <name>"
 
-  if [ -f "$(session_file "$name")" ]; then
-    clear_pending "$name"
-    exec "$SELF" attach "$name"
+  local pfile lock sfile wi=0
+  pfile=$(pending_file "$name")
+  sfile=$(session_file "$name")
+
+  # Handle brief handoff window while cmd_new --in-terminal writes pending.json after session.create.
+  if [ ! -f "$pfile" ] && [ -f "$sfile" ]; then
+    while [ ! -f "$pfile" ] && [ "$wi" -lt 40 ]; do
+      [ "$(jq -r 'if .creating == true then "true" else "false" end' "$sfile" 2>/dev/null || echo false)" = true ] || break
+      sleep 0.05
+      wi=$((wi + 1))
+    done
   fi
 
-  local pf
-  pf=$(pending_file "$name")
-  if [ ! -f "$pf" ]; then
-    say "no pending sandbox config found for $name"
-    if [ -t 0 ]; then
-      printf '\nPress Enter to close this tab.'
-      read -r -t 600 _ || true
+  # If creation already finished (e.g. Rex restarted this terminal block), seamlessly attach.
+  if [ ! -f "$pfile" ]; then
+    [ -f "$sfile" ] || die "no Microsandbox session named $name. Run: rex-msb list"
+    cmd_attach "$name"
+    return $?
+  fi
+
+  lock=$(creating_lock_dir "$name")
+  if ! mkdir "$lock" 2>/dev/null; then
+    if is_bootstrapping "$name"; then
+      printf 'Waiting for Microsandbox %s creation to finish…\n' "$name" >&2
+      while is_bootstrapping "$name" && [ -f "$pfile" ]; do
+        sleep 0.5
+      done
+      if [ ! -f "$pfile" ] && [ -f "$sfile" ]; then
+        cmd_attach "$name"
+        return $?
+      fi
+      die "sandbox $name creation did not complete"
     fi
-    exit 1
+    rm -rf "$lock"
+    mkdir "$lock" 2>/dev/null || die "another bootstrap is already running for $name"
   fi
+  printf '%s\n' "$$" >"$lock/pid"
+  N_LOCK=$lock
 
-  printf '%s\n' "$$" >"$(pending_pid_file "$name")"
-
-  local backend profile mode image display_hint cpus memory idle no_net custom repo agent task
-  backend=$(jq -r '.backend // "local"' "$pf")
-  profile=$(jq -r '.profile // ""' "$pf")
-  mode=$(jq -r '.mode // "direct"' "$pf")
-  image=$(jq -r '.image // ""' "$pf")
-  display_hint=$(jq -r '.display_image // .image // "sandbox"' "$pf")
-  cpus=$(jq -r '.cpus // ""' "$pf")
-  memory=$(jq -r '.memory // ""' "$pf")
-  idle=$(jq -r '.idle // ""' "$pf")
-  no_net=$(jq -r '.no_net // ""' "$pf")
-  custom=$(jq -r '.custom // ""' "$pf")
-  repo=$(jq -r '.repo // ""' "$pf")
-  agent=$(jq -r '.agent // ""' "$pf")
-  task=$(jq -r '.task // ""' "$pf")
+  local backend profile mode image cpus memory idle custom no_net existed_before
+  backend=$(jq -r '.backend // "local"' "$pfile")
+  profile=$(jq -r '.profile // ""' "$pfile")
+  mode=$(jq -r '.mode // "direct"' "$pfile")
+  image=$(jq -r '.image // ""' "$pfile")
+  cpus=$(jq -r '.cpus // ""' "$pfile")
+  memory=$(jq -r '.memory // ""' "$pfile")
+  idle=$(jq -r '.idle // ""' "$pfile")
+  custom=$(jq -r '.custom // ""' "$pfile")
+  no_net=$(jq -r 'if .no_net == true then "1" else "" end' "$pfile")
+  PROJECT=$(jq -r '.project // ""' "$pfile")
+  existed_before=$(jq -r '.existed_before // "unknown"' "$pfile")
+  CUSTOM=$custom
 
   local files=() secrets=() mounts=() net_rules=() msb_args=() item
-  while IFS= read -r item; do [ -n "$item" ] && files+=("$item"); done < <(jq -r '.files[]? // empty' "$pf")
-  while IFS= read -r item; do [ -n "$item" ] && secrets+=("$item"); done < <(jq -r '.secrets[]? // empty' "$pf")
-  while IFS= read -r item; do [ -n "$item" ] && mounts+=("$item"); done < <(jq -r '.mounts[]? // empty' "$pf")
-  while IFS= read -r item; do [ -n "$item" ] && net_rules+=("$item"); done < <(jq -r '.net_rules[]? // empty' "$pf")
-  while IFS= read -r item; do [ -n "$item" ] && msb_args+=("$item"); done < <(jq -r '.msb_args[]? // empty' "$pf")
+  while IFS= read -r -d '' item; do files+=("$item"); done < <(jq -j '.files[]? | (., "\u0000")' "$pfile")
+  while IFS= read -r -d '' item; do secrets+=("$item"); done < <(jq -j '.secrets[]? | (., "\u0000")' "$pfile")
+  while IFS= read -r -d '' item; do mounts+=("$item"); done < <(jq -j '.mounts[]? | (., "\u0000")' "$pfile")
+  while IFS= read -r -d '' item; do net_rules+=("$item"); done < <(jq -j '.net_rules[]? | (., "\u0000")' "$pfile")
+  while IFS= read -r -d '' item; do msb_args+=("$item"); done < <(jq -j '.msb_args[]? | (., "\u0000")' "$pfile")
 
-  project_json "$name" "$repo" "$agent" "$task"
-  CUSTOM=$custom
+  local target_desc="$image"
+  [ -n "$target_desc" ] || [ "${#files[@]}" -eq 0 ] || target_desc=$(basename "${files[0]}")
+
+  N_NAME=$name
+  N_BACKEND=$backend
+  N_PROFILE=$profile
+  N_EXISTED_BEFORE=$existed_before
+  N_REMOVE_META=1
+  trap cleanup_new EXIT
+  trap 'on_new_signal 130' INT
+  trap 'on_new_signal 143' TERM HUP
+
+  if [ -t 1 ]; then
+    printf '\033]0;Starting %s\007' "$name"
+    printf 'Creating Microsandbox %s (%s, %s)…\n' "$name" "$backend" "${target_desc:-sandbox}"
+    printf '(First-time image pulls may take a minute. Ctrl-C to cancel.)\n\n'
+  fi
 
   local create_args=(create)
   local f s
-  for f in "${files[@]+"${files[@]}"}"; do create_args+=(--file "$f"); done
+  for f in "${files[@]+"${files[@]}"}"; do
+    create_args+=(--file "$f")
+  done
   [ -n "$image" ] && create_args+=("$image")
   create_args+=(--name "$name" --label rex-microsandbox=1 --label "rex-microsandbox.mode=$mode")
   [ -n "$cpus" ] && create_args+=(--cpus "$cpus")
@@ -1097,45 +1277,44 @@ cmd_boot() {
   if [ -n "$idle" ] && [ "$idle" != 0 ]; then
     create_args+=(--idle-timeout "${idle}m")
   fi
-  if [ -n "$no_net" ] && [ "$no_net" != 0 ] && [ "$no_net" != false ]; then
+  if [ -n "$no_net" ]; then
     create_args+=(--no-net)
   fi
-  for s in "${secrets[@]+"${secrets[@]}"}"; do create_args+=(--secret "$s"); done
-  for s in "${mounts[@]+"${mounts[@]}"}"; do create_args+=(--volume "$s"); done
-  for s in "${net_rules[@]+"${net_rules[@]}"}"; do create_args+=(--net-rule "$s"); done
-  for s in "${msb_args[@]+"${msb_args[@]}"}"; do create_args+=("$s"); done
+  for s in "${secrets[@]+"${secrets[@]}"}"; do
+    create_args+=(--secret "$s")
+  done
+  for s in "${mounts[@]+"${mounts[@]}"}"; do
+    create_args+=(--volume "$s")
+  done
+  for s in "${net_rules[@]+"${net_rules[@]}"}"; do
+    create_args+=(--net-rule "$s")
+  done
+  for s in "${msb_args[@]+"${msb_args[@]}"}"; do
+    create_args+=("$s")
+  done
 
-  N_NAME=$name
-  N_BACKEND=$backend
-  N_PROFILE=$profile
-  BOOT_INTERRUPTED=0
-  trap cleanup_boot EXIT
-  trap 'BOOT_INTERRUPTED=1; exit 130' INT TERM
-
-  printf '\033]0;Creating %s\007Creating Microsandbox %s (%s · %s)…\n\n' "$name" "$name" "$display_hint" "$backend"
-  if ! run_msb "$backend" "$profile" "${create_args[@]}"; then
-    say "msb create failed for $name"
-    exit 1
+  local rc=0
+  run_msb_create_tracked 0 "" "$backend" "$profile" "${create_args[@]}" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    bootstrap_fail "msb create failed for $name (exit $rc)" "$rc"
   fi
   N_CREATED=1
 
   local slug=""
   if [ "$backend" = cloud ] && { [ "$mode" = rex-host ] || [ "$CLOUD_DIRECT_SSH" = openssh ]; }; then
     slug=$(msb_cloud_slug "$name" "$profile" 2>/dev/null || true)
-    if [ -z "$slug" ]; then
-      die "could not resolve Microsandbox Cloud SSH slug for $name (set MSB_API_KEY or configure api_key_ref in your cloud profile, or use direct mode with native msb ssh)"
-    fi
+    [ -n "$slug" ] || bootstrap_fail "could not resolve Microsandbox Cloud SSH slug for $name (set MSB_API_KEY or configure api_key_ref in your cloud profile, or use direct mode with native msb ssh)"
   elif [ "$backend" = local ] && [ "$mode" = rex-host ]; then
-    ensure_local_key_authorized
+    ensure_local_key_authorized || bootstrap_fail "could not authorize SSH key with msb ssh authorize"
   fi
 
   if [ "$mode" = rex-host ] || [ -n "$PROJECT" ]; then
-    printf 'Configuring guest environment…\n'
-    upload_guest_bundle "$name" "$backend" "$profile" "$mode" || die "guest bootstrap failed inside $name"
+    [ -t 1 ] && printf 'Bootstrapping guest environment inside %s…\n' "$name"
+    upload_guest_bundle "$name" "$backend" "$profile" "$mode" || bootstrap_fail "guest bootstrap failed inside $name"
   fi
 
   if [ "$mode" = rex-host ] || { [ "$backend" = cloud ] && [ "$CLOUD_DIRECT_SSH" = openssh ]; }; then
-    write_ssh_entry "$name" "$backend" "$slug" "$GUEST_USER" || die "failed to write SSH config for $name"
+    write_ssh_entry "$name" "$backend" "$slug" "$GUEST_USER" || bootstrap_fail "failed to write SSH config for $name"
   fi
 
   local display_image="$image"
@@ -1145,58 +1324,45 @@ cmd_boot() {
     [ -n "$display_image" ] || display_image="sandboxfile:$(basename "${files[0]}")"
   fi
 
-  # Collect Rex session/block IDs written by `cmd_new --in-terminal` (wait briefly in case
-  # `msb create` finished before the parent finished writing the sidecar file).
-  local rex_meta rsid="" rbid="" rhid="" await_rex_meta="false" tries=0
-  await_rex_meta=$(jq -r '.await_rex_meta // false' "$pf" 2>/dev/null || echo false)
-  rex_meta=$(pending_rex_file "$name")
-  if [ "$await_rex_meta" = true ] && [ ! -f "$rex_meta" ] && use_rex; then
-    while [ ! -f "$rex_meta" ] && [ "$tries" -lt 20 ]; do
-      sleep 0.05
-      tries=$((tries + 1))
-    done
+  local rhid="" host=""
+  if [ "$mode" = rex-host ] || { [ "$backend" = cloud ] && [ "$CLOUD_DIRECT_SSH" = openssh ]; }; then
+    host="$name.msb"
   fi
-  if [ -f "$rex_meta" ]; then
-    rsid=$(jq -r '.rex_session_id // ""' "$rex_meta" 2>/dev/null || true)
-    rbid=$(jq -r '.rex_block_id // ""' "$rex_meta" 2>/dev/null || true)
-  fi
-  [ -n "$rbid" ] || rbid=${REX_BLOCK:-}
-
-  write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER" "$rsid" "" ||
-    die "failed to persist session metadata for $name"
-  [ -n "$rbid" ] && append_rex_block_id "$name" "$rbid" >/dev/null 2>&1 || true
-
   if [ "$mode" = rex-host ] && use_rex; then
-    printf 'Connecting Rex host %s…\n' "$name"
-    "$REX" hosts add "$name" "ssh://$name.msb" >/dev/null 2>&1 ||
-      say "could not add host to Rex. Add manually: rex hosts add $name ssh://$name.msb"
-    rhid=$(rex_host_id "$name" "ssh://$name.msb" 2>/dev/null || true)
-    if [ -n "$rhid" ]; then
-      write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER" "$rsid" "$rhid" || true
-      if [ "$(host_tabs_probe)" = yes ]; then
-        if [ -n "${REX_BLOCK:-}" ]; then
-          rex_tab_here "$name" rex-host || true
-        else
-          rex_open_host_tab "$name" "$rhid" >/dev/null || true
-        fi
-        "$SELF" tabs --start >/dev/null 2>&1 || true
-      fi
-    fi
-    N_OK=1
-    clear_pending "$name"
-    trap - EXIT INT TERM
-    exit 0
+    "$REX" hosts add "$name" "ssh://$host" >/dev/null 2>&1 ||
+      say "could not add host to Rex. Add manually: rex hosts add $name ssh://$host"
+    rhid=$(rex_host_id "$name" "ssh://$host" 2>/dev/null || true)
   fi
+
+  write_session "$name" "$backend" "$profile" "$mode" "$display_image" "$slug" "$GUEST_USER" "" "$rhid" "" false ||
+    bootstrap_fail "failed to persist session metadata for $name"
+  rm -f "$pfile"
+
+  N_OK=1
+  trap - EXIT INT TERM HUP
+  rm -rf "$lock"
+  N_LOCK=""
 
   if use_rex && [ "$(host_tabs_probe)" = yes ]; then
     "$SELF" tabs --start >/dev/null 2>&1 || true
   fi
 
-  N_OK=1
-  clear_pending "$name"
-  trap - EXIT INT TERM
-  printf '\033]0;%s\007\n' "$name"
-  exec "$SELF" attach "$name"
+  if [ "$mode" = rex-host ] && use_rex && [ "$(host_tabs_probe)" = yes ] && [ -n "${REX_BLOCK:-}" ]; then
+    if rex_tab_here "$name" rex-host; then
+      exit 0
+    fi
+  fi
+
+  if [ -t 1 ]; then
+    printf '\033]0;%s\007' "$name"
+    if [ "$mode" = rex-host ] && [ -n "$host" ]; then
+      printf '\nRex host %s (ssh://%s) is ready. Connect via Rex hosts, or continue in this shell:\n\n' "$name" "$host"
+    else
+      printf '\nSandbox %s is ready.\n\n' "$name"
+    fi
+  fi
+
+  cmd_attach "$name"
 }
 
 # ------------------------------------------------------------------------------------------------ list, wake, open
@@ -1205,20 +1371,21 @@ cmd_list() {
   [ "${1:-}" = --json ] && JSON=1
   need jq "$MSB"
   local local_ok=0 local_list="" cloud_checked=0 cloud_ok=0 cloud_list=""
-  local f name backend profile mode image st
+  local f name backend profile mode image st creating
 
   if local_list=$(run_msb local "" list --format json 2>/dev/null); then
     local_ok=1
   fi
 
-  {
   for f in "$STATE"/sessions/*.json; do
     [ -f "$f" ] || continue
+    case "$f" in *.pending.json) continue ;; esac
     name=$(jq -r .name "$f")
     backend=$(jq -r '.backend // "local"' "$f")
     profile=$(jq -r '.profile // ""' "$f")
     mode=$(jq -r '.mode // "direct"' "$f")
     image=$(jq -r '.image // ""' "$f")
+    creating=$(jq -r 'if .creating == true then "true" else "false" end' "$f")
     if [ "$backend" = local ] && [ -z "$profile" ]; then
       if [ "$local_ok" = 1 ]; then
         st=$(printf '%s' "$local_list" | jq -r --arg n "$name" '[.[]? | select(.name == $n) | .status][0] // empty' 2>/dev/null)
@@ -1242,21 +1409,11 @@ cmd_list() {
     else
       st=$(msb_state "$name" "$backend" "$profile")
     fi
-    jq -c --arg st "$st" '{name, backend, mode, image, state: $st, created}' "$f"
-  done
-  for f in "$STATE"/pending/*.json; do
-    [ -f "$f" ] || continue
-    case "$f" in *.rex.json) continue ;; esac
-    name=$(jq -r '.name // empty' "$f" 2>/dev/null || true)
-    [ -n "$name" ] || continue
-    [ ! -f "$(session_file "$name")" ] || { clear_pending "$name"; continue; }
-    if pending_is_live "$name" || pending_is_recent "$f"; then
-      jq -c '{name, backend: (.backend // "local"), mode: (.mode // "direct"), image: (.display_image // .image // "sandbox"), state: "creating", created: (.created // "")}' "$f"
-    else
-      clear_pending "$name"
+    if [ "$creating" = true ] && { [ "$st" = gone ] || [ "$st" = unknown ]; } && [ -f "$(pending_file "$name")" ]; then
+      st=starting
     fi
-  done
-  } | if [ -n "$JSON" ]; then
+    jq -c --arg st "$st" '{name, backend, mode, image, state: $st, created}' "$f"
+  done | if [ -n "$JSON" ]; then
     jq -s -c .
   else
     jq -r '"\(.name)\t\(.state)\t\(.backend)\t\(.mode)\t\(.image)\t\(.created)"' |
@@ -1266,29 +1423,15 @@ cmd_list() {
 }
 
 cmd_wake() {
-  local name="" into_tab="" in_terminal="" backend profile mode image slug user was st t0 rsid="" rhid=""
+  local name="" into_tab="" backend profile mode image slug user was st t0 rsid="" rhid=""
   for a in "$@"; do
     case "$a" in
       --json) JSON=1 ;;
       --into-tab) into_tab=1 ;;
-      --in-terminal) in_terminal=1 ;;
       *) name=$a ;;
     esac
   done
   [ -n "$name" ] || die "usage: rex-msb wake <name> [--json]"
-  if [ ! -f "$(session_file "$name")" ] && [ -f "$(pending_file "$name")" ]; then
-    if pending_is_live "$name" || pending_is_recent "$(pending_file "$name")"; then
-      rsid=$(jq -r '.rex_session_id // ""' "$(pending_rex_file "$name")" 2>/dev/null || true)
-      if [ -n "$JSON" ]; then
-        jq -cn --arg name "$name" --arg rsid "$rsid" \
-          '{name: $name, state: "creating"} + (if $rsid != "" then {session_id: $rsid} else {} end)'
-      else
-        echo "$name is still being created"
-      fi
-      return 0
-    fi
-    clear_pending "$name"
-  fi
   have_session "$name"
   t0=$(now_ms)
   backend=$(field "$name" backend)
@@ -1298,24 +1441,19 @@ cmd_wake() {
   slug=$(field "$name" slug)
   user=$(field "$name" user)
   rhid=$(field "$name" rex_host_id)
+  rsid=$(field "$name" rex_session_id)
 
-  # Direct mode with --in-terminal: when no owned sandbox tab is open yet, open the Rex tab
-  # right away and let `rex-msb attach` wake the microVM with live output (no 28s timeout).
-  if [ -n "$in_terminal" ] && [ -z "$into_tab" ] && [ "$mode" = direct ] && use_rex && ! rex_session_has_live_block "$name"; then
-    rsid=$(rex_open_direct_session "$name" || true)
-    if [ "$(host_tabs_probe)" = yes ]; then
-      "$SELF" tabs --start >/dev/null 2>&1 || true
-    fi
-    if [ -n "$rsid" ]; then
-      write_session "$name" "$backend" "$profile" "$mode" "$image" "$slug" "${user:-$GUEST_USER}" "$rsid" "$rhid" || true
+  if [ -f "$(pending_file "$name")" ]; then
+    if use_rex && { [ -z "$rsid" ] || ! rex_session_exists "$rsid"; }; then
+      rsid=$(rex_open_bootstrap_session "$name" || true)
     fi
     if [ -n "$JSON" ]; then
       jq -cn --arg name "$name" --arg backend "$backend" --arg mode "$mode" --arg rsid "$rsid" \
         --argjson ms "$(($(now_ms) - t0))" \
-        '{name: $name, backend: $backend, mode: $mode, state: "waking", ms: $ms}
+        '{name: $name, backend: $backend, mode: $mode, was: "starting", state: "starting", ms: $ms}
          + (if $rsid != "" then {session_id: $rsid} else {} end)'
     else
-      echo "opening $name…"
+      echo "$name is still starting"
     fi
     return 0
   fi
@@ -1340,7 +1478,7 @@ cmd_wake() {
     write_ssh_entry "$name" "$backend" "$slug" "${user:-$GUEST_USER}" || die "failed to write SSH config for $name"
     write_session "$name" "$backend" "$profile" "$mode" "$image" "$slug" "${user:-$GUEST_USER}" || die "failed to save session metadata"
   elif [ "$backend" = local ] && [ "$mode" = rex-host ]; then
-    ensure_local_key_authorized
+    ensure_local_key_authorized || die "could not authorize SSH key with msb ssh authorize"
     write_ssh_entry "$name" "$backend" "" "${user:-$GUEST_USER}" || die "failed to write SSH config for $name"
   fi
   rm -f "$STATE/sessions/$name.refused"
@@ -1418,6 +1556,20 @@ cmd_attach() {
   local name=${1:-} backend profile st slug
   [ -n "$name" ] || die "usage: rex-msb attach <name>"
   have_session "$name"
+
+  if [ -f "$(pending_file "$name")" ]; then
+    if is_bootstrapping "$name"; then
+      printf 'Waiting for Microsandbox %s to finish creating…\n' "$name" >&2
+      while is_bootstrapping "$name" && [ -f "$(pending_file "$name")" ]; do
+        sleep 0.5
+      done
+      [ -f "$(session_file "$name")" ] || die "sandbox $name creation did not complete"
+    else
+      cmd_bootstrap "$name"
+      return $?
+    fi
+  fi
+
   backend=$(field "$name" backend)
   profile=$(field "$name" profile)
   slug=$(field "$name" slug)
@@ -1565,13 +1717,12 @@ cmd_modify() {
   done
   err_file=$(mktemp)
   out_file=$(mktemp)
-  rc=0
-  run_msb "$backend" "$profile" modify "$name" "${mod_args[@]}" >"$out_file" 2>"$err_file" || rc=$?
-  if [ "$rc" -eq 0 ]; then
+  if run_msb "$backend" "$profile" modify "$name" "${mod_args[@]}" >"$out_file" 2>"$err_file"; then
     cat "$out_file"
     rm -f "$out_file" "$err_file"
     return 0
   fi
+  rc=$?
   # Cloud sandboxes cannot be restarted directly by `msb modify --restart`;
   # fall back to `--next-start` followed by explicit stop + start.
   if [ "$want_restart" = 1 ] && grep -qi 'cannot be restarted by modify' "$err_file"; then
@@ -1769,6 +1920,19 @@ cmd_delete() {
   backend=$(field "$name" backend)
   profile=$(field "$name" profile)
 
+  local lock bpid wi=0
+  lock=$(creating_lock_dir "$name")
+  if [ -f "$lock/pid" ]; then
+    bpid=$(cat "$lock/pid" 2>/dev/null || true)
+    if [ -n "$bpid" ] && kill -0 "$bpid" 2>/dev/null; then
+      kill -TERM "$bpid" 2>/dev/null || true
+      while kill -0 "$bpid" 2>/dev/null && [ "$wi" -lt 20 ]; do
+        sleep 0.1
+        wi=$((wi + 1))
+      done
+    fi
+  fi
+
   if [ -z "$force_local" ]; then
     errfile=$(mktemp "${TMPDIR:-/tmp}/rex-msb-rm.XXXXXX")
     if ! run_msb "$backend" "$profile" rm --force "$name" >/dev/null 2>"$errfile"; then
@@ -1786,7 +1950,9 @@ cmd_delete() {
   fi
 
   use_rex && rex_forget_session "$name"
-  rm -f "$(session_file "$name")" "$STATE/sessions/$name.refused" "$STATE/ssh.d/$name.conf" "$STATE/known_hosts.d/$name"
+  rm -f "$(session_file "$name")" "$(pending_file "$name")" "$STATE/sessions/$name.refused" \
+    "$STATE/ssh.d/$name.conf" "$STATE/known_hosts.d/$name"
+  rm -rf "$(creating_lock_dir "$name")"
   echo "$name deleted"
 }
 
@@ -1895,10 +2061,10 @@ cmd_doctor() {
   fi
 
   [ -n "$CUSTOM" ] && line ok "custom setup: $CUSTOM"
-  line info "sessions: $(find "$STATE/sessions" -name '*.json' 2>/dev/null | wc -l | tr -d ' '), state in $STATE"
+  line info "sessions: $(find "$STATE/sessions" -name '*.json' ! -name '*.pending.json' 2>/dev/null | wc -l | tr -d ' '), state in $STATE"
 
   if command -v "$MSB" >/dev/null 2>&1; then
-    known=$(find "$STATE/sessions" -name '*.json' -exec jq -r '.name' {} + 2>/dev/null || true)
+    known=$(find "$STATE/sessions" -name '*.json' ! -name '*.pending.json' -exec jq -r '.name' {} + 2>/dev/null || true)
     run_msb local "" list --label rex-microsandbox=1 --format json 2>/dev/null |
       jq -r '.[]?.name' 2>/dev/null | while read -r nm; do
         [ -n "$nm" ] || continue
@@ -1917,7 +2083,7 @@ cmd=${1:-help}
 [ $# -gt 0 ] && shift
 case "$cmd" in
   new) cmd_new "$@" ;;
-  boot) cmd_boot "$@" ;;
+  bootstrap) cmd_bootstrap "$@" ;;
   list | ls) cmd_list "$@" ;;
   inspect) cmd_inspect "$@" ;;
   modify) cmd_modify "$@" ;;
