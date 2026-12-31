@@ -277,31 +277,54 @@ function M.setup(opts)
     end
   end
 
-  local function open_tab_in_current_session(name, label)
-    if not rex.session or not rex.session.new_window or not rex.layout or not rex.layout.block then
-      local res = run({ "open", name, "--json" }, 28)
-      select_session(res)
-      return res
-    end
-    local w, werr = rex.session.new_window{
-      label = label or name,
-      layout = rex.layout.block{
-        flavor = SHELL_FLAVOR,
-        options = {
-          shell = "none",
-          command = { bin(), "attach", name },
+  local function open_tab_in_current_session(name, label, subcmd, ctx)
+    subcmd = subcmd or "attach"
+    if rex.session and rex.session.new_window and rex.layout and rex.layout.block then
+      local w, werr = rex.session.new_window{
+        label = label or name,
+        layout = rex.layout.block{
+          flavor = SHELL_FLAVOR,
+          options = {
+            shell = "none",
+            command = { bin(), subcmd, name },
+          },
         },
-      },
-    }
-    if werr ~= nil then
-      error("rex-microsandbox: could not open tab: " .. tostring(werr), 0)
+      }
+      if werr ~= nil then
+        error("rex-microsandbox: could not open tab: " .. tostring(werr), 0)
+      end
+      return { name = name, window_id = w and w.window_id }
     end
-    return { name = name, window_id = w and w.window_id }
+    if ctx and ctx.session_id and rex.call then
+      local w, werr = rex.call("session.new_window", {
+        session_id = ctx.session_id,
+        focus = true,
+        window_label = label or name,
+        layout = {
+          block = {
+            flavor = SHELL_FLAVOR,
+            label = label or name,
+            options = {
+              shell = "none",
+              command = { bin(), subcmd, name },
+            },
+          },
+        },
+      })
+      if werr ~= nil then
+        error("rex-microsandbox: could not open tab: " .. tostring(werr), 0)
+      end
+      return { name = name, window_id = w and w.window_id }
+    end
+    local res = run({ "open", name, "--json" }, 60, "The sandbox may still be starting. Try again in a moment.")
+    select_session(res)
+    return res
   end
 
   local function create_session(opts_new)
     local args = { "new" }
     if opts_new.name and opts_new.name ~= "" then args[#args + 1] = opts_new.name end
+    args[#args + 1] = "--in-terminal"
     args[#args + 1] = "--json"
     for _, f in ipairs(common_flags(opts_new)) do args[#args + 1] = f end
     if opts_new.mount and opts_new.mount ~= "" then
@@ -315,7 +338,7 @@ function M.setup(opts)
         args[#args + 1] = value
       end
     end
-    local res = run(args, 28, "Sandbox creation may still be finishing. Check Microsandbox: Sessions.")
+    local res = run(args, 60, "Sandbox creation may still be finishing. Check Microsandbox: Sessions.")
     select_session(res)
     return res
   end
@@ -602,7 +625,7 @@ function M.setup(opts)
   end
 
   local function open_session(name)
-    local res = run({ "open", name, "--json" }, 28, "The sandbox may still be starting. Try again in a moment.")
+    local res = run({ "open", name, "--json" }, 60, "The sandbox may still be starting. Try again in a moment.")
     select_session(res)
     return res
   end
@@ -670,7 +693,7 @@ function M.setup(opts)
     if not what then return end
 
     local function run_modify_with_restart_prompt(base_args, prompt_title)
-      local ok, res = pcall(run, base_args, 28)
+      local ok, res = pcall(run, base_args, 60)
       if ok then return res end
       local msg = tostring(res)
       if msg:find("requires restart", 1, true) or msg:find("without a restart", 1, true) then
@@ -679,7 +702,7 @@ function M.setup(opts)
         local retry = {}
         for _, a in ipairs(base_args) do retry[#retry + 1] = a end
         retry[#retry + 1] = (when == "restart" and "--restart" or "--next-start")
-        return run(retry, 45)
+        return run(retry, 60)
       end
       error(res, 0)
     end
@@ -751,7 +774,7 @@ function M.setup(opts)
       if not when then return end
       local spec = src .. ":" .. dst .. (perm == "ro" and ":ro" or "")
       local flag = when == "restart" and "--restart" or "--next-start"
-      return run({ "modify", name, "--mount", spec, flag }, 28)
+      return run({ "modify", name, "--mount", spec, flag }, 60)
     elseif what == "rm_mount" then
       local info = inspect_safe(name)
       local mounts = info.config and info.config.spec and info.config.spec.mounts
@@ -776,21 +799,21 @@ function M.setup(opts)
       local when = ask_apply_mode("Removing a mount requires a restart")
       if not when then return end
       local flag = when == "restart" and "--restart" or "--next-start"
-      return run({ "modify", name, "--mount-rm", trim(guest), flag }, 28)
+      return run({ "modify", name, "--mount-rm", trim(guest), flag }, 60)
     elseif what == "add_port" then
       local mapping = rex.ui.input{ title = "Publish port", placeholder = "e.g. 8080:8080 or 127.0.0.1:3000:3000" }
       if not mapping or trim(mapping) == "" then return end
       local when = ask_apply_mode("Port changes require a restart")
       if not when then return end
       local flag = when == "restart" and "--restart" or "--next-start"
-      return run({ "modify", name, "--port", trim(mapping), flag }, 28)
+      return run({ "modify", name, "--port", trim(mapping), flag }, 60)
     elseif what == "rm_port" then
       local mapping = rex.ui.input{ title = "Host port to stop publishing", placeholder = "e.g. 8080, 127.0.0.1:8080, or 8080/udp" }
       if not mapping or trim(mapping) == "" then return end
       local when = ask_apply_mode("Port changes require a restart")
       if not when then return end
       local flag = when == "restart" and "--restart" or "--next-start"
-      return run({ "modify", name, "--port-rm", trim(mapping), flag }, 28)
+      return run({ "modify", name, "--port-rm", trim(mapping), flag }, 60)
     elseif what == "resize" then
       local function parse_mib(val)
         local n, unit = tostring(val or ""):match("^%s*(%d+)%s*([A-Za-z]*)%s*$")
@@ -845,7 +868,7 @@ function M.setup(opts)
         args[#args + 1] = mem
       end
       args[#args + 1] = (retry == "restart" and "--restart" or "--next-start")
-      return run(args, 28)
+      return run(args, 60)
     elseif what == "add_env" then
       local kv = rex.ui.input{ title = "Environment variable (KEY=VALUE)", placeholder = "e.g. NODE_ENV=development" }
       if not kv or trim(kv) == "" then return end
@@ -897,7 +920,7 @@ function M.setup(opts)
     category = cfg.category,
     keywords = "microsandbox msb sandbox sessions list open wake sleep stop delete",
     args = { name = "string?" },
-    run = function(_, args)
+    run = function(ctx, args)
       if args and args.name and args.name ~= "" then
         return open_session(args.name)
       end
@@ -927,6 +950,7 @@ function M.setup(opts)
 
       local s = by_name[choice] or {}
       local is_running = (s.state == "running" or s.state == "awake")
+      local is_starting = (s.state == "starting")
       local action = rex.ui.pick{
         title = choice,
         placeholder = "Choose action",
@@ -934,7 +958,8 @@ function M.setup(opts)
           {
             id = "open",
             title = "Open Session",
-            subtitle = is_running and "Switch to or open its Rex session" or "Wake the microVM and open it",
+            subtitle = is_starting and "Switch to its live creation session"
+              or (is_running and "Switch to or open its Rex session" or "Wake the microVM and open it"),
             icon = "terminal",
           },
           {
@@ -967,11 +992,11 @@ function M.setup(opts)
       if action == "open" then
         return open_session(choice)
       elseif action == "tab" then
-        return open_tab_in_current_session(choice, choice)
+        return open_tab_in_current_session(choice, choice, "attach", ctx)
       elseif action == "modify" then
         return modify_session(choice)
       elseif action == "sleep" then
-        run({ "sleep", choice }, 28)
+        run({ "sleep", choice }, 60)
       elseif action == "delete" then
         local sure = rex.ui.pick{
           title = "Delete " .. choice .. " permanently?",
@@ -982,7 +1007,7 @@ function M.setup(opts)
           },
         }
         if sure == "delete" then
-          run({ "delete", choice, "--yes" }, 28)
+          run({ "delete", choice, "--yes" }, 60)
         end
       end
     end,
@@ -995,10 +1020,10 @@ function M.setup(opts)
     category = cfg.category,
     keywords = "microsandbox msb quick shell tab terminal vm",
     args = { name = "string?", image = "string?" },
-    run = function(_, args)
+    run = function(ctx, args)
       args = args or {}
       if args.name and args.name ~= "" then
-        return open_tab_in_current_session(args.name, args.name)
+        return open_tab_in_current_session(args.name, args.name, "attach", ctx)
       end
       local list = run({ "list", "--json" }, 15)
       local items = {
@@ -1023,13 +1048,23 @@ function M.setup(opts)
         if not src then return end
         local name = rex.ui.input{ title = "Sandbox name", placeholder = "Leave blank for auto-generated" }
         if name == nil then return end
-        local create_args = { "new", "--no-rex-session", "--json" }
+        local can_tab = (rex.session and rex.session.new_window and rex.layout and rex.layout.block)
+          or (ctx and ctx.session_id and rex.call)
+        if not can_tab then
+          return create_session({ name = trim(name), image = src.image, file = src.file })
+        end
+        local create_args = { "new", "--no-rex-session", "--prepare", "--json" }
         if trim(name) ~= "" then create_args[#create_args + 1] = trim(name) end
         for _, f in ipairs(common_flags(src)) do create_args[#create_args + 1] = f end
         local res = run(create_args, 28)
-        return open_tab_in_current_session(res.name, res.name)
+        local ok, tab_or_err = pcall(open_tab_in_current_session, res.name, "Starting " .. res.name, "bootstrap", ctx)
+        if not ok then
+          pcall(run, { "delete", res.name, "--yes", "--force-local" }, 10)
+          error(tab_or_err, 0)
+        end
+        return tab_or_err
       end
-      return open_tab_in_current_session(choice, choice)
+      return open_tab_in_current_session(choice, choice, "attach", ctx)
     end,
   }
 

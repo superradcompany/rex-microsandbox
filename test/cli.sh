@@ -58,6 +58,17 @@ case "$cmd" in
       esac
       shift
     done
+    if [ -f "$DB/fail_create" ]; then
+      echo "image pull failed: manifest unknown" >&2
+      exit 1
+    fi
+    if [ -f "$DB/slow_create" ]; then
+      printf '%s\n' "$$" >"$DB/slow_create.pid"
+      jq -n --arg n "$name" --arg i "${image:-from-sandboxfile}" --arg b "${dest:-${MSB_BACKEND:-local}}" \
+        '{name: $n, status: "Running", image: $i, backend: $b}' >"$DB/$name.json"
+      sleep 30
+      exit 0
+    fi
     jq -n --arg n "$name" --arg i "${image:-from-sandboxfile}" --arg b "${dest:-${MSB_BACKEND:-local}}" \
       '{name: $n, status: "Running", image: $i, backend: $b}' >"$DB/$name.json"
     ;;
@@ -177,7 +188,16 @@ case "${1:-}" in
     payload=${4:-}
     case "$method" in
       hosts.list) echo '{"hosts":[{"id":"host:h1","label":"mixbox","endpoints":["ssh://mixbox.msb"]}]}' ;;
-      session.list) echo '{"sessions":[{"session_id":"session:s1","label":"▪ mixbox"},{"session_id":"session:unrelated","label":"mixbox"}]}' ;;
+      session.list)
+        if [ -f "$MOCKDB/rex_sessions_json" ]; then
+          cat "$MOCKDB/rex_sessions_json"
+        else
+          echo '{"sessions":[{"session_id":"session:s1","label":"▪ mixbox"},{"session_id":"session:unrelated","label":"mixbox"}]}'
+        fi
+        ;;
+      session.create)
+        echo '{"session_id":"session:boot1","initial_windows":[{"window_id":"w:boot1","block_ids":["b:boot1"],"revision":1}]}'
+        ;;
       session.list_blocks)
         if [ -f "$MOCKDB/rex_malformed" ]; then
           echo "not-json"
@@ -372,3 +392,108 @@ chmod +x "$no_jq_bin/bash"
 HOME="$pdir" PATH="$no_jq_bin" /bin/sh "$here/sandbox/project.sh" </dev/null >/dev/null 2>&1 || true
 [ -f "$pdir/.config/rex-microsandbox/project.json" ] || fail "project.sh consumed project.json despite missing jq"
 echo "ok (project-prereq-guard)"
+
+# 9. --in-terminal opens Rex immediately, shows starting state, then bootstrap creates & attaches (and re-attaches on restart)
+: >"$MOCKDB/rex.log"
+: >"$MOCKDB/msb.log"
+printf '{"sessions":[{"session_id":"session:boot1","label":"▪ termbox"}]}\n' >"$MOCKDB/rex_sessions_json"
+term_out=$(PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX="$FAKEBIN/rex-mock" \
+  bash "$here/bin/rex-msb" new termbox --image python --in-terminal --json)
+printf '%s' "$term_out" | jq -e '.name == "termbox" and .creating == true and .session_id == "session:boot1"' >/dev/null ||
+  fail "--in-terminal did not return immediate creating session: $term_out"
+grep -q '^create ' "$MOCKDB/msb.log" && fail "--in-terminal ran msb create synchronously instead of deferring to bootstrap"
+grep -q 'session.create .*"window_label":"Starting termbox".*"bootstrap","termbox"' "$MOCKDB/rex.log" ||
+  fail "--in-terminal did not open Rex bootstrap session"
+[ -f "$STATE/sessions/termbox.pending.json" ] || fail "--in-terminal did not write pending.json"
+run_cli list --json | jq -e 'map(select(.name == "termbox" and .state == "starting")) | length == 1' >/dev/null ||
+  fail "list did not report pending sandbox as starting"
+wake_starting=$(PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX="$FAKEBIN/rex-mock" \
+  bash "$here/bin/rex-msb" open termbox --json)
+printf '%s' "$wake_starting" | jq -e '.state == "starting" and .session_id == "session:boot1"' >/dev/null ||
+  fail "open while starting did not return existing bootstrap session: $wake_starting"
+boot_out=$(run_cli bootstrap termbox)
+[ "$boot_out" = "ATTACH-OK:termbox" ] || fail "bootstrap did not create and attach: $boot_out"
+[ ! -f "$STATE/sessions/termbox.pending.json" ] || fail "bootstrap left pending.json behind"
+jq -e '.rex_session_id == "session:boot1" and (.rex_block_ids | index("b:boot1") != null) and (.creating // false) == false' \
+  "$STATE/sessions/termbox.json" >/dev/null || fail "bootstrap lost Rex session/block IDs or creating flag"
+# Simulating Rex terminal restart: re-running bootstrap after completion attaches directly without recreating.
+creates_before=$(grep -c '^create ' "$MOCKDB/msb.log" || true)
+reattach_out=$(run_cli bootstrap termbox)
+creates_after=$(grep -c '^create ' "$MOCKDB/msb.log" || true)
+[ "$reattach_out" = "ATTACH-OK:termbox" ] || fail "bootstrap re-attach failed: $reattach_out"
+[ "$creates_before" = "$creates_after" ] || fail "bootstrap re-ran msb create after completion"
+run_cli delete termbox --yes >/dev/null
+rm -f "$MOCKDB/rex_sessions_json"
+echo "ok (in-terminal-and-bootstrap)"
+
+# 10. --prepare resolves relative Sandboxfile + bind mount paths before bootstrap runs from another cwd, preserving named volumes
+rel_dir="$tmp/rel-work"
+mkdir -p "$rel_dir/src"
+printf 'image: ubuntu\n' >"$rel_dir/Sandboxfile"
+: >"$MOCKDB/msb.log"
+(cd "$rel_dir" && run_cli new relbox --file Sandboxfile --mount ./src:/workspace/src:ro --mount myvol:/data --msb-arg --trust-host-cas --prepare --json) |
+  jq -e '.name == "relbox" and .creating == true' >/dev/null || fail "--prepare failed"
+[ -f "$STATE/sessions/relbox.pending.json" ] || fail "--prepare did not write pending.json"
+boot_rel=$(cd / && run_cli bootstrap relbox)
+[ "$boot_rel" = "ATTACH-OK:relbox" ] || fail "bootstrap from / failed: $boot_rel"
+grep -q -- "create --file $rel_dir/Sandboxfile --name relbox" "$MOCKDB/msb.log" ||
+  fail "bootstrap did not pass absolutized Sandboxfile path"
+grep -q -- "--volume $rel_dir/src:/workspace/src:ro --volume myvol:/data" "$MOCKDB/msb.log" ||
+  fail "bootstrap did not preserve absolutized bind mount + named volume"
+grep -q -- "--trust-host-cas" "$MOCKDB/msb.log" || fail "bootstrap dropped dash-prefixed --msb-arg"
+run_cli delete relbox --yes >/dev/null
+echo "ok (prepare-relative-paths)"
+
+# 11. Pre-existing untracked sandbox fails fast before opening Rex and is NEVER deleted
+jq -n '{name:"dupebox",status:"Stopped",image:"python",backend:"local"}' >"$MOCKDB/dupebox.json"
+: >"$MOCKDB/rex.log"
+if dupe_err=$(PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX="$FAKEBIN/rex-mock" \
+  bash "$here/bin/rex-msb" new dupebox --image python --in-terminal --json 2>&1); then
+  fail "new succeeded despite pre-existing untracked sandbox"
+fi
+printf '%s' "$dupe_err" | grep -q 'already exists' || fail "unexpected collision error: $dupe_err"
+[ ! -s "$MOCKDB/rex.log" ] || fail "collision opened a Rex session before failing"
+[ -f "$MOCKDB/dupebox.json" ] || fail "collision deleted pre-existing untracked sandbox"
+rm -f "$MOCKDB/dupebox.json"
+echo "ok (untracked-collision-guard)"
+
+# 12. Interrupted msb create kills child msb and cleans up half-created sandbox (zero orphans)
+: >"$MOCKDB/slow_create"
+rm -f "$MOCKDB/slow_create.pid"
+PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX=none \
+  bash "$here/bin/rex-msb" new slowbox --image python --json >/dev/null 2>&1 &
+new_pid=$!
+i=0
+while [ ! -f "$MOCKDB/slow_create.pid" ] && [ "$i" -lt 50 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+[ -f "$MOCKDB/slow_create.pid" ] || fail "fake msb slow_create never started"
+child_msb_pid=$(cat "$MOCKDB/slow_create.pid")
+kill -TERM "$new_pid"
+wait "$new_pid" 2>/dev/null || true
+rm -f "$MOCKDB/slow_create" "$MOCKDB/slow_create.pid"
+if kill -0 "$child_msb_pid" 2>/dev/null; then
+  kill -KILL "$child_msb_pid" 2>/dev/null || true
+  fail "interrupted rex-msb left child msb process alive"
+fi
+[ ! -f "$MOCKDB/slowbox.json" ] || fail "interrupted rex-msb left orphaned sandbox in msb"
+[ ! -f "$STATE/sessions/slowbox.json" ] || fail "interrupted rex-msb left session file behind"
+echo "ok (signal-cleanup-no-orphans)"
+
+# 13. Failed msb create inside bootstrap cleans up pending state and lock cleanly
+run_cli new failbox --image ubuntu --prepare --json >/dev/null
+: >"$MOCKDB/fail_create"
+if run_cli bootstrap failbox >/dev/null 2>&1; then
+  rm -f "$MOCKDB/fail_create"
+  fail "bootstrap succeeded despite msb create failure"
+fi
+rm -f "$MOCKDB/fail_create"
+[ ! -f "$STATE/sessions/failbox.json" ] || fail "failed bootstrap left session file"
+[ ! -f "$STATE/sessions/failbox.pending.json" ] || fail "failed bootstrap left pending.json"
+[ ! -d "$STATE/sessions/failbox.creating.lock" ] || fail "failed bootstrap left lock dir"
+echo "ok (bootstrap-failure-cleanup)"
