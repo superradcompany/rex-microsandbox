@@ -107,6 +107,10 @@ case "$cmd" in
     rm -f "$DB/$name.json"
     ;;
   modify)
+    if [ -f "$DB/fail_modify" ]; then
+      echo "error: cannot modify without a restart" >&2
+      exit 1
+    fi
     echo '{"modified":true}'
     ;;
   exec)
@@ -186,6 +190,9 @@ case "${1:-}" in
         else
           echo '{"blocks":[{"block_id":"b:other","label":"zsh","host":null}]}'
         fi
+        ;;
+      session.create)
+        echo '{"session_id":"session:boot1","initial_windows":[{"window_id":"w:1","block_ids":["b:boot1"]}]}'
         ;;
       session.new_window)
         echo '{"window_id":"w:2","block_ids":["b:reopened"]}'
@@ -372,3 +379,59 @@ chmod +x "$no_jq_bin/bash"
 HOME="$pdir" PATH="$no_jq_bin" /bin/sh "$here/sandbox/project.sh" </dev/null >/dev/null 2>&1 || true
 [ -f "$pdir/.config/rex-microsandbox/project.json" ] || fail "project.sh consumed project.json despite missing jq"
 echo "ok (project-prereq-guard)"
+
+# 9. Non-blocking --in-terminal creation + boot idempotency + --prepare + --in-terminal wake + modify exit code
+: >"$MOCKDB/msb.log"
+: >"$MOCKDB/rex.log"
+boot_out=$(PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX="$FAKEBIN/rex-mock" bash "$here/bin/rex-msb" new fastbox --in-terminal --image ubuntu --json)
+printf '%s' "$boot_out" | jq -e '.name == "fastbox" and .state == "creating" and .session_id == "session:boot1"' >/dev/null ||
+  fail "--in-terminal did not return creating session immediately: $boot_out"
+grep -q '^create ' "$MOCKDB/msb.log" && fail "--in-terminal ran msb create synchronously instead of inside terminal"
+grep -q 'session.create' "$MOCKDB/rex.log" || fail "--in-terminal did not open Rex session"
+grep -q '"boot","fastbox"' "$MOCKDB/rex.log" || fail "--in-terminal session command did not target boot"
+run_cli list --json | jq -e '.[] | select(.name == "fastbox" and .state == "creating")' >/dev/null ||
+  fail "creating sandbox missing from list --json"
+open_creating=$(PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX="$FAKEBIN/rex-mock" bash "$here/bin/rex-msb" open fastbox --in-terminal --json)
+printf '%s' "$open_creating" | jq -e '.state == "creating" and .session_id == "session:boot1"' >/dev/null ||
+  fail "open on creating sandbox did not return its session_id: $open_creating"
+boot_run=$(PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX="$FAKEBIN/rex-mock" bash "$here/bin/rex-msb" boot fastbox)
+printf '%s' "$boot_run" | grep -q 'ATTACH-OK:fastbox' || fail "boot did not attach after create: $boot_run"
+jq -e '.rex_session_id == "session:boot1" and (.rex_block_ids | index("b:boot1")) != null' "$STATE/sessions/fastbox.json" >/dev/null ||
+  fail "boot did not persist rex_session_id/rex_block_ids"
+[ ! -f "$STATE/pending/fastbox.json" ] || fail "boot left pending spec behind"
+create_count_1=$(grep -c '^create ' "$MOCKDB/msb.log")
+boot_rerun=$(run_cli boot fastbox)
+printf '%s' "$boot_rerun" | grep -q 'ATTACH-OK:fastbox' || fail "idempotent boot did not attach: $boot_rerun"
+create_count_2=$(grep -c '^create ' "$MOCKDB/msb.log")
+[ "$create_count_1" = "$create_count_2" ] || fail "idempotent boot ran msb create a second time"
+
+# modify must propagate non-zero exit status from msb modify
+: >"$MOCKDB/fail_modify"
+if run_cli modify fastbox --secret "GITHUB_TOKEN@api.github.com" >/dev/null 2>&1; then
+  rm -f "$MOCKDB/fail_modify"
+  fail "modify swallowed non-zero exit code from msb modify"
+fi
+rm -f "$MOCKDB/fail_modify"
+
+# --prepare + boot (Quick Shell Tab flow)
+prep_out=$(run_cli new quickbox --prepare --image alpine --json)
+printf '%s' "$prep_out" | jq -e '.name == "quickbox" and .state == "creating"' >/dev/null ||
+  fail "--prepare failed: $prep_out"
+quick_boot=$(run_cli boot quickbox)
+printf '%s' "$quick_boot" | grep -q 'ATTACH-OK:quickbox' || fail "quick boot did not attach: $quick_boot"
+
+# --in-terminal wake on sleeping direct sandbox without live block opens tab without blocking on msb start
+jq '.status = "Stopped"' "$MOCKDB/fastbox.json" >"$MOCKDB/fastbox.json.tmp" && mv "$MOCKDB/fastbox.json.tmp" "$MOCKDB/fastbox.json"
+: >"$MOCKDB/msb.log"
+wake_out=$(PATH="$FAKEBIN:$PATH" MOCKDB="$MOCKDB" REX_MSB_HOME="$STATE" REX_MSB_MSB="$FAKEBIN/msb" \
+  REX_MSB_MSB_HOME="$MSBHOME" REX_MSB_REX="$FAKEBIN/rex-mock" bash "$here/bin/rex-msb" open fastbox --in-terminal --json)
+printf '%s' "$wake_out" | jq -e '.state == "waking" and .session_id == "session:boot1"' >/dev/null ||
+  fail "--in-terminal open did not return waking session immediately: $wake_out"
+grep -q '^start ' "$MOCKDB/msb.log" && fail "--in-terminal open blocked on msb start instead of delegating to attach"
+
+run_cli delete fastbox --yes >/dev/null
+run_cli delete quickbox --yes >/dev/null
+echo "ok (in-terminal-boot-and-modify-rc)"

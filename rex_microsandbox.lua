@@ -277,9 +277,9 @@ function M.setup(opts)
     end
   end
 
-  local function open_tab_in_current_session(name, label)
+  local function open_tab_in_current_session(name, label, subcmd)
     if not rex.session or not rex.session.new_window or not rex.layout or not rex.layout.block then
-      local res = run({ "open", name, "--json" }, 28)
+      local res = run({ "open", name, "--in-terminal", "--json" }, 28)
       select_session(res)
       return res
     end
@@ -289,7 +289,7 @@ function M.setup(opts)
         flavor = SHELL_FLAVOR,
         options = {
           shell = "none",
-          command = { bin(), "attach", name },
+          command = { bin(), subcmd or "attach", name },
         },
       },
     }
@@ -300,7 +300,7 @@ function M.setup(opts)
   end
 
   local function create_session(opts_new)
-    local args = { "new" }
+    local args = { "new", "--in-terminal" }
     if opts_new.name and opts_new.name ~= "" then args[#args + 1] = opts_new.name end
     args[#args + 1] = "--json"
     for _, f in ipairs(common_flags(opts_new)) do args[#args + 1] = f end
@@ -602,14 +602,14 @@ function M.setup(opts)
   end
 
   local function open_session(name)
-    local res = run({ "open", name, "--json" }, 28, "The sandbox may still be starting. Try again in a moment.")
+    local res = run({ "open", name, "--in-terminal", "--json" }, 28, "The sandbox may still be starting. Try again in a moment.")
     select_session(res)
     return res
   end
 
   local function state_icon(state)
     if state == "running" or state == "awake" then return "terminal" end
-    if state == "stopped" or state == "asleep" or state == "paused" then return "clock" end
+    if state == "stopped" or state == "asleep" or state == "paused" or state == "creating" or state == "waking" then return "clock" end
     return "package"
   end
 
@@ -926,6 +926,9 @@ function M.setup(opts)
       if choice == "__new__" then return ask_new() end
 
       local s = by_name[choice] or {}
+      if s.state == "creating" then
+        return open_session(choice)
+      end
       local is_running = (s.state == "running" or s.state == "awake")
       local action = rex.ui.pick{
         title = choice,
@@ -1019,15 +1022,19 @@ function M.setup(opts)
       }
       if not choice then return end
       if choice == "__new__" then
+        local backend, profile = pick_backend()
+        if not backend then return end
         local src = args.image and { image = args.image } or pick_source()
         if not src then return end
+        src.backend = backend
+        src.profile = profile
         local name = rex.ui.input{ title = "Sandbox name", placeholder = "Leave blank for auto-generated" }
         if name == nil then return end
-        local create_args = { "new", "--no-rex-session", "--json" }
+        local create_args = { "new", "--prepare", "--json" }
         if trim(name) ~= "" then create_args[#create_args + 1] = trim(name) end
         for _, f in ipairs(common_flags(src)) do create_args[#create_args + 1] = f end
-        local res = run(create_args, 28)
-        return open_tab_in_current_session(res.name, res.name)
+        local res = run(create_args, 20)
+        return open_tab_in_current_session(res.name, res.name, "boot")
       end
       return open_tab_in_current_session(choice, choice)
     end,
